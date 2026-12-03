@@ -1,0 +1,625 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>Vidbox TV</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; -webkit-tap-highlight-color: transparent; }
+  html, body {
+    width: 100%; height: 100%; overflow: hidden;
+    background: #070B12; color: #F0F5FF;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    user-select: none;
+  }
+
+  /* Full-bleed Hero Backdrop */
+  #bg-wrap {
+    position: fixed; inset: 0; z-index: 0; pointer-events: none; overflow: hidden;
+  }
+  #bg-img {
+    width: 100%; height: 78%; object-fit: cover; object-position: center 20%;
+    opacity: 0; transition: opacity 260ms ease-out;
+    will-change: opacity;
+  }
+  #bg-img.show { opacity: 0.72; }
+  #bg-vignette {
+    position: absolute; inset: 0;
+    background:
+      linear-gradient(90deg, #070B12 0%, rgba(7,11,18,0.88) 34%, rgba(7,11,18,0.22) 72%, rgba(7,11,18,0.5) 100%),
+      linear-gradient(0deg, #070B12 24%, rgba(7,11,18,0.82) 48%, rgba(7,11,18,0.12) 82%, rgba(7,11,18,0.65) 100%);
+  }
+
+  /* Top Navigation Bar */
+  #topbar {
+    position: fixed; top: 0; left: 0; right: 0; height: 64px; z-index: 20;
+    display: flex; align-items: center; padding: 0 42px; gap: 14px;
+  }
+  .brand {
+    font-size: 23px; font-weight: 900; letter-spacing: 1.5px; margin-right: 18px;
+    background: linear-gradient(90deg, #ff4757, #ffa502);
+    -webkit-background-clip: text; -webkit-text-fill-color: transparent;
+  }
+  .brand-tv {
+    font-size: 11px; font-weight: 800; color: #07131E; background: #00E5FF;
+    padding: 2px 7px; border-radius: 5px; margin-left: 6px; vertical-align: middle;
+    -webkit-text-fill-color: #07131E;
+  }
+  .nav-pill {
+    padding: 7px 16px; border-radius: 20px; font-size: 13.5px; font-weight: 600;
+    color: #C7D6EC; background: rgba(16, 24, 40, 0.85);
+    border: 2px solid rgba(255,255,255,0.1);
+    transition: transform 110ms cubic-bezier(0.22,1,0.36,1), border-color 110ms, background 110ms;
+    will-change: transform;
+  }
+  .nav-pill.active-tab { color: #00E5FF; border-color: rgba(0,229,255,0.45); }
+  .nav-pill.focused {
+    color: #07131E; background: #00E5FF; border-color: #FFFFFF;
+    transform: scale(1.07);
+  }
+  #sync-dot {
+    margin-left: auto; font-size: 12px; color: #7C96BA; display: flex; align-items: center; gap: 7px;
+  }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: #00E5FF; }
+  .dot.ok { background: #3EE089; }
+
+  /* Hero Details Stage (Pinned upper half) */
+  #hero {
+    position: fixed; top: 68px; left: 42px; width: 56%; z-index: 10;
+    pointer-events: none;
+  }
+  #hero-logo {
+    max-height: 78px; max-width: 380px; object-fit: contain; object-position: left center;
+    display: none; margin-bottom: 10px;
+  }
+  #hero-title {
+    font-size: 36px; font-weight: 800; line-height: 1.1; letter-spacing: -0.5px;
+    margin-bottom: 10px; color: #FFFFFF;
+    display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+  }
+  #hero-meta {
+    display: flex; align-items: center; gap: 10px; font-size: 13.5px; color: #C2D3EB;
+    margin-bottom: 10px; font-weight: 600;
+  }
+  .meta-tag {
+    padding: 2px 8px; border-radius: 5px; font-size: 11px; font-weight: 800;
+    background: rgba(0,229,255,0.18); color: #00E5FF; border: 1px solid rgba(0,229,255,0.35);
+    text-transform: uppercase;
+  }
+  .star { color: #FFC312; }
+  #hero-desc {
+    font-size: 14px; line-height: 1.45; color: #B4C5DF; max-width: 620px;
+    display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden;
+    margin-bottom: 14px;
+  }
+  #hero-actions { display: flex; gap: 12px; pointer-events: auto; }
+  .hero-btn {
+    padding: 10px 24px; border-radius: 10px; font-size: 14.5px; font-weight: 700;
+    display: inline-flex; align-items: center; gap: 8px;
+    border: 2px solid transparent;
+    transition: transform 110ms cubic-bezier(0.22,1,0.36,1), border-color 110ms, background 110ms;
+    will-change: transform;
+  }
+  .hero-btn.primary { background: #F4F7FC; color: #070B12; }
+  .hero-btn.secondary { background: rgba(20, 30, 48, 0.88); color: #E2ECF9; border-color: rgba(255,255,255,0.18); }
+  .hero-btn.focused {
+    transform: scale(1.07);
+    border-color: #00E5FF;
+    box-shadow: 0 0 14px rgba(0,229,255,0.7);
+  }
+  .hero-btn.primary.focused { background: #00E5FF; color: #06131E; border-color: #FFFFFF; }
+
+  /* Rows Viewport (GPU-translated vertically at 60fps!) */
+  #rows-viewport {
+    position: fixed; top: 342px; left: 0; right: 0; bottom: 0; z-index: 12;
+    overflow: hidden;
+  }
+  #rows-track {
+    padding: 6px 0 80px 0;
+    will-change: transform;
+    transition: transform 170ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .row { margin-bottom: 20px; }
+  .row-hdr {
+    padding: 0 42px 8px 42px;
+    display: flex; align-items: baseline; gap: 10px;
+  }
+  .row-title { font-size: 17px; font-weight: 700; color: #EAF2FF; letter-spacing: 0.2px; }
+  .row-count { font-size: 12px; color: #6F88AB; font-weight: 600; }
+
+  .row-scroller { overflow: hidden; padding: 6px 42px 10px 42px; }
+  .row-items {
+    display: flex; gap: 14px;
+    will-change: transform;
+    transition: transform 155ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .card {
+    flex: 0 0 138px; width: 138px;
+    border-radius: 12px; position: relative;
+    background: #101828;
+    border: 2.5px solid rgba(255,255,255,0.10);
+    overflow: hidden;
+    transition: transform 140ms cubic-bezier(0.16,1,0.3,1), border-color 140ms, box-shadow 140ms;
+    will-change: transform;
+  }
+  .card-img-wrap { width: 100%; height: 202px; background: linear-gradient(155deg, #17233B 0%, #0C1220 100%); position: relative; overflow: hidden; }
+  .card img {
+    width: 100%; height: 100%; object-fit: cover; display: block;
+    opacity: 0; transition: opacity 220ms ease-out;
+  }
+  .card img.loaded { opacity: 1; }
+  .card-rating {
+    position: absolute; top: 6px; right: 6px;
+    background: rgba(7, 11, 18, 0.86); color: #FFD452;
+    font-size: 10.5px; font-weight: 800; padding: 2px 6px; border-radius: 6px;
+  }
+  .card-type {
+    position: absolute; top: 6px; left: 6px;
+    background: rgba(7, 11, 18, 0.84); color: #E2EEFF;
+    font-size: 9.5px; font-weight: 800; padding: 2px 6px; border-radius: 5px;
+    text-transform: uppercase; letter-spacing: 0.4px;
+  }
+  .card-name {
+    padding: 7px 8px; font-size: 12px; font-weight: 600; color: #D7E3F5;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .card.focused {
+    transform: scale(1.09);
+    border-color: #FFFFFF;
+    box-shadow: 0 10px 26px rgba(0,0,0,0.72), 0 0 18px rgba(255,255,255,0.35);
+    z-index: 5;
+  }
+  .card.focused .card-name { color: #FFFFFF; }
+  .card.press { transform: scale(1.02); border-color: #00E5FF; }
+  .ico { width: 14px; height: 14px; vertical-align: -2px; margin-right: 5px; fill: none; stroke: currentColor; stroke-width: 2.2; stroke-linecap: round; stroke-linejoin: round; }
+
+  /* Empty / Initial Loading State */
+  #empty-state {
+    position: fixed; inset: 0; display: flex; flex-direction: column;
+    align-items: center; justify-content: center; z-index: 15; gap: 12px;
+    color: #9BB2D1; font-size: 16px;
+  }
+  #empty-state.hide { display: none; }
+  .spinner {
+    width: 34px; height: 34px; border-radius: 50%;
+    border: 3px solid rgba(0,229,255,0.2); border-top-color: #00E5FF;
+    animation: spin 750ms linear infinite;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+</style>
+</head>
+<body>
+  <div id="bg-wrap">
+    <img id="bg-img" referrerpolicy="no-referrer" alt="">
+    <div id="bg-vignette"></div>
+  </div>
+
+  <div id="topbar">
+    <div class="brand">VIDBOX<span class="brand-tv">TV</span></div>
+    <div class="nav-pill active-tab" data-nav="all">All</div>
+    <div class="nav-pill" data-nav="movie">Movies</div>
+    <div class="nav-pill" data-nav="tv">TV Shows</div>
+    <div class="nav-pill" data-nav="search"><svg class="ico" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M20 20l-4.2-4.2"/></svg>Search</div>
+    <div class="nav-pill" data-nav="web">Full Web</div>
+    <div class="nav-pill" data-nav="menu"><svg class="ico" viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/><circle cx="9" cy="6" r="2" fill="currentColor"/><circle cx="15" cy="12" r="2" fill="currentColor"/><circle cx="11" cy="18" r="2" fill="currentColor"/></svg>Menu</div>
+    <div id="sync-dot"><span class="dot" id="dot-el"></span><span id="sync-txt">Preloaded UI</span></div>
+  </div>
+
+  <div id="hero">
+    <img id="hero-logo" referrerpolicy="no-referrer" alt="">
+    <div id="hero-title">Loading Vidbox...</div>
+    <div id="hero-meta"></div>
+    <div id="hero-desc"></div>
+    <div id="hero-actions">
+      <div class="hero-btn primary" id="btn-play">&#9654; Watch Now</div>
+      <div class="hero-btn secondary" id="btn-refresh">&#8635; Refresh Titles</div>
+    </div>
+  </div>
+
+  <div id="rows-viewport">
+    <div id="rows-track"></div>
+  </div>
+
+  <div id="empty-state">
+    <div class="spinner"></div>
+    <div id="empty-msg">Fetching latest titles...</div>
+  </div>
+
+<script>
+(function () {
+  var IMG_POSTER = 'https://image.tmdb.org/t/p/w342';
+  var IMG_BACKDROP = 'https://image.tmdb.org/t/p/w780';
+  var IMG_LOGO = 'https://image.tmdb.org/t/p/w300';
+
+  var rawCatalog = null;
+  var filterType = 'all'; // 'all' | 'movie' | 'tv'
+  var rowsData = [];      // filtered [{ title, items }]
+  var rowDoms = [];       // [{ rowEl, itemsEl, cardEls, scrollX }]
+
+  // 2D focus coordinate:
+  // zone 0 = topbar (col = 0..5)
+  // zone 1 = hero buttons (col = 0..1)
+  // zone 2 = catalog rows (row = 0..rowsData.length-1, col = 0..items.length-1)
+  var focusState = { zone: 2, row: 0, col: 0 };
+  var activeHeroItem = null;
+  var heroTimer = null;
+  var lastBgPath = '';
+
+  var topbarPills = Array.prototype.slice.call(document.querySelectorAll('.nav-pill'));
+  var heroBtns = [document.getElementById('btn-play'), document.getElementById('btn-refresh')];
+  var bgImg = document.getElementById('bg-img');
+  var heroLogo = document.getElementById('hero-logo');
+  var heroTitle = document.getElementById('hero-title');
+  var heroMeta = document.getElementById('hero-meta');
+  var heroDesc = document.getElementById('hero-desc');
+  var rowsTrack = document.getElementById('rows-track');
+  var emptyState = document.getElementById('empty-state');
+  var emptyMsg = document.getElementById('empty-msg');
+  var dotEl = document.getElementById('dot-el');
+  var syncTxt = document.getElementById('sync-txt');
+
+  var ROW_HEIGHT = 288; // approx height per row including margin
+  var CARD_STEP = 152;  // 138px width + 14px gap
+
+  function setStatus(ok, text) {
+    dotEl.className = ok ? 'dot ok' : 'dot';
+    syncTxt.textContent = text;
+  }
+
+  function updateHero(item, immediate) {
+    if (!item) return;
+    activeHeroItem = item;
+    if (heroTimer) { clearTimeout(heroTimer); heroTimer = null; }
+
+    var apply = function () {
+      if (item.logo) {
+        heroLogo.src = IMG_LOGO + item.logo;
+        heroLogo.style.display = 'block';
+        heroTitle.style.display = 'none';
+      } else {
+        heroLogo.style.display = 'none';
+        heroTitle.style.display = '';
+        heroTitle.textContent = item.title || 'Untitled';
+      }
+
+      var typeLabel = item.type === 'tv' ? 'TV Series' : 'Movie';
+      var parts = ['<span class="meta-tag">' + typeLabel + '</span>'];
+      if (item.rating && item.rating > 0) parts.push('<span class="star">&#9733;</span> ' + item.rating.toFixed(1));
+      if (item.year) parts.push(item.year);
+      heroMeta.innerHTML = parts.join(' &nbsp;&middot;&nbsp; ');
+      heroDesc.textContent = item.overview || '';
+
+      var bgPath = item.backdrop || item.poster || '';
+      if (bgPath && bgPath !== lastBgPath) {
+        lastBgPath = bgPath;
+        bgImg.classList.remove('show');
+        bgImg.onload = function () { bgImg.classList.add('show'); };
+        bgImg.src = IMG_BACKDROP + bgPath;
+      }
+    };
+
+    if (immediate) apply();
+    else heroTimer = setTimeout(apply, 140); // slight debounce so rapid D-pad scrolling stays 60fps
+  }
+
+  function buildFilteredRows() {
+    rowsData = [];
+    if (!rawCatalog || !rawCatalog.rows) return;
+    for (var i = 0; i < rawCatalog.rows.length; i++) {
+      var r = rawCatalog.rows[i];
+      var items = [];
+      for (var j = 0; j < r.items.length; j++) {
+        var it = r.items[j];
+        if (filterType === 'all' || it.type === filterType) items.push(it);
+      }
+      if (items.length) rowsData.push({ title: r.title, items: items });
+    }
+  }
+
+  function renderRows() {
+    buildFilteredRows();
+    rowsTrack.innerHTML = '';
+    rowDoms = [];
+
+    if (!rowsData.length) {
+      emptyState.classList.remove('hide');
+      emptyMsg.textContent = rawCatalog ? 'No titles match this filter.' : 'Fetching latest titles...';
+      return;
+    }
+    emptyState.classList.add('hide');
+
+    var frag = document.createDocumentFragment();
+    for (var r = 0; r < rowsData.length; r++) {
+      var rowObj = rowsData[r];
+      var rowEl = document.createElement('div');
+      rowEl.className = 'row';
+
+      var hdr = document.createElement('div');
+      hdr.className = 'row-hdr';
+      hdr.innerHTML = '<div class="row-title">' + escapeHtml(rowObj.title) + '</div>' +
+                      '<div class="row-count">' + rowObj.items.length + '</div>';
+      rowEl.appendChild(hdr);
+
+      var scroller = document.createElement('div');
+      scroller.className = 'row-scroller';
+      var itemsEl = document.createElement('div');
+      itemsEl.className = 'row-items';
+
+      var cardEls = [];
+      for (var c = 0; c < rowObj.items.length; c++) {
+        var it = rowObj.items[c];
+        var card = document.createElement('div');
+        card.className = 'card';
+        var posterPath = it.poster || '';
+        var ratingHtml = (it.rating && it.rating > 0) ? ('<div class="card-rating">&#9733; ' + it.rating.toFixed(1) + '</div>') : '';
+        var typeHtml = '<div class="card-type">' + (it.type === 'tv' ? 'TV' : 'HD') + '</div>';
+        card.innerHTML =
+          '<div class="card-img-wrap">' +
+          (posterPath ? '<img decoding="async" referrerpolicy="no-referrer" data-path="' + escapeHtml(posterPath) + '" alt="">' : '') +
+          typeHtml + ratingHtml +
+          '</div>' +
+          '<div class="card-name">' + escapeHtml(it.title) + '</div>';
+        (function (rr, cc) {
+          card.addEventListener('click', function () {
+            focusState = { zone: 2, row: rr, col: cc };
+            applyFocus();
+            activateFocused();
+          });
+        })(r, c);
+        itemsEl.appendChild(card);
+        cardEls.push(card);
+      }
+
+      scroller.appendChild(itemsEl);
+      rowEl.appendChild(scroller);
+      frag.appendChild(rowEl);
+      rowDoms.push({ rowEl: rowEl, itemsEl: itemsEl, cardEls: cardEls, scrollX: 0 });
+    }
+
+    rowsTrack.appendChild(frag);
+
+    // Restore saved position if coming back from watching a movie
+    try {
+      var saved = sessionStorage.getItem('vb_focus');
+      if (saved) {
+        var parsed = JSON.parse(saved);
+        if (parsed && typeof parsed.zone === 'number') focusState = parsed;
+      }
+    } catch (e) {}
+
+    clampFocus();
+    applyFocus(true);
+  }
+
+  function escapeHtml(s) {
+    return String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  }
+
+  function clampFocus() {
+    if (focusState.zone === 0) {
+      focusState.col = Math.max(0, Math.min(topbarPills.length - 1, focusState.col));
+    } else if (focusState.zone === 1) {
+      focusState.col = Math.max(0, Math.min(heroBtns.length - 1, focusState.col));
+    } else {
+      if (!rowsData.length) { focusState.zone = 0; focusState.col = 0; return; }
+      focusState.row = Math.max(0, Math.min(rowsData.length - 1, focusState.row));
+      focusState.col = Math.max(0, Math.min(rowsData[focusState.row].items.length - 1, focusState.col));
+    }
+  }
+
+  function hydrateVisiblePosters(activeRow, activeCol) {
+    var rStart = Math.max(0, activeRow - 1);
+    var rEnd = Math.min(rowDoms.length - 1, activeRow + 2);
+    for (var r = rStart; r <= rEnd; r++) {
+      var rd = rowDoms[r];
+      if (!rd) continue;
+      var cStart = (r === activeRow) ? Math.max(0, activeCol - 3) : 0;
+      var cEnd = (r === activeRow) ? Math.min(rd.cardEls.length - 1, activeCol + 11) : Math.min(rd.cardEls.length - 1, 10);
+      for (var c = cStart; c <= cEnd; c++) {
+        var img = rd.cardEls[c] && rd.cardEls[c].querySelector('img[data-path]');
+        if (!img || img.__srcSet) continue;
+        img.__srcSet = true;
+        (function (im, path) {
+          im.onload = function () { im.classList.add('loaded'); };
+          im.onerror = function () {
+            if (!im.__fb) {
+              im.__fb = true;
+              im.src = 'https://image.tmdb.org/t/p/w185' + path;
+            }
+          };
+          im.src = IMG_POSTER + path;
+        })(img, img.getAttribute('data-path'));
+      }
+    }
+  }
+
+  var prevFocusedEl = null;
+
+  function applyFocus(immediateHero) {
+    if (prevFocusedEl) prevFocusedEl.classList.remove('focused');
+    prevFocusedEl = null;
+
+    clampFocus();
+    try { sessionStorage.setItem('vb_focus', JSON.stringify(focusState)); } catch (e) {}
+
+    if (focusState.zone === 0) {
+      prevFocusedEl = topbarPills[focusState.col];
+      prevFocusedEl.classList.add('focused');
+      hydrateVisiblePosters(0, 0);
+      return;
+    }
+    if (focusState.zone === 1) {
+      prevFocusedEl = heroBtns[focusState.col];
+      prevFocusedEl.classList.add('focused');
+      hydrateVisiblePosters(0, 0);
+      return;
+    }
+
+    // Zone 2: Movie/TV poster rows (O(1) GPU translate!)
+    var rd = rowDoms[focusState.row];
+    if (!rd) return;
+    var card = rd.cardEls[focusState.col];
+    if (!card) return;
+    card.classList.add('focused');
+    prevFocusedEl = card;
+
+    // Vertical GPU scroll of rows track
+    var targetY = focusState.row * ROW_HEIGHT;
+    rowsTrack.style.transform = 'translate3d(0,' + (-targetY) + 'px,0)';
+
+    // Horizontal GPU scroll of active row
+    var viewW = window.innerWidth - 84;
+    var maxScrollX = Math.max(0, rd.cardEls.length * CARD_STEP - viewW);
+    var desiredX = Math.max(0, Math.min(maxScrollX, (focusState.col - 1) * CARD_STEP));
+    if (desiredX !== rd.scrollX) {
+      rd.scrollX = desiredX;
+      rd.itemsEl.style.transform = 'translate3d(' + (-desiredX) + 'px,0,0)';
+    }
+
+    hydrateVisiblePosters(focusState.row, focusState.col);
+    updateHero(rowsData[focusState.row].items[focusState.col], !!immediateHero);
+  }
+
+  function move(dir) {
+    if (focusState.zone === 0) {
+      if (dir === 'left' && focusState.col > 0) focusState.col--;
+      else if (dir === 'right' && focusState.col < topbarPills.length - 1) focusState.col++;
+      else if (dir === 'down') { focusState.zone = 1; focusState.col = 0; }
+    } else if (focusState.zone === 1) {
+      if (dir === 'left' && focusState.col > 0) focusState.col--;
+      else if (dir === 'right' && focusState.col < heroBtns.length - 1) focusState.col++;
+      else if (dir === 'up') { focusState.zone = 0; focusState.col = 0; }
+      else if (dir === 'down' && rowsData.length) { focusState.zone = 2; }
+    } else {
+      if (dir === 'left') {
+        if (focusState.col > 0) focusState.col--;
+      } else if (dir === 'right') {
+        var maxC = rowsData[focusState.row] ? rowsData[focusState.row].items.length - 1 : 0;
+        if (focusState.col < maxC) focusState.col++;
+      } else if (dir === 'up') {
+        if (focusState.row > 0) {
+          focusState.row--;
+        } else {
+          focusState.zone = 1;
+          focusState.col = 0;
+        }
+      } else if (dir === 'down') {
+        if (focusState.row < rowsData.length - 1) focusState.row++;
+      }
+    }
+    applyFocus(false);
+    return true;
+  }
+
+  function setFilter(t) {
+    filterType = t;
+    topbarPills.forEach(function (p) {
+      var nav = p.getAttribute('data-nav');
+      if (nav === 'all' || nav === 'movie' || nav === 'tv') {
+        p.classList.toggle('active-tab', nav === t);
+      }
+    });
+    focusState = { zone: 2, row: 0, col: 0 };
+    renderRows();
+  }
+
+  function activateFocused() {
+    if (prevFocusedEl) {
+      prevFocusedEl.classList.add('press');
+      setTimeout(function () { if (prevFocusedEl) prevFocusedEl.classList.remove('press'); }, 110);
+    }
+
+    if (focusState.zone === 0) {
+      var nav = topbarPills[focusState.col].getAttribute('data-nav');
+      if (nav === 'all' || nav === 'movie' || nav === 'tv') setFilter(nav);
+      else if (nav === 'search' && window.VidboxBridge) window.VidboxBridge.openSearch();
+      else if (nav === 'web' && window.VidboxBridge) window.VidboxBridge.openFullSite();
+      else if (nav === 'menu' && window.VidboxBridge) window.VidboxBridge.openMenu();
+      return true;
+    }
+    if (focusState.zone === 1) {
+      if (focusState.col === 0 && activeHeroItem && window.VidboxBridge) {
+        window.VidboxBridge.openTitle(activeHeroItem.type || 'movie', String(activeHeroItem.id));
+      } else if (focusState.col === 1 && window.VidboxBridge) {
+        setStatus(false, 'Refreshing...');
+        window.VidboxBridge.refreshCatalog();
+      }
+      return true;
+    }
+    if (focusState.zone === 2 && rowsData[focusState.row]) {
+      var item = rowsData[focusState.row].items[focusState.col];
+      if (item && window.VidboxBridge) {
+        window.VidboxBridge.openTitle(item.type || 'movie', String(item.id));
+      }
+      return true;
+    }
+    return false;
+  }
+
+  // Click handlers for Mouse Cursor mode / touch
+  topbarPills.forEach(function (p, idx) {
+    p.addEventListener('click', function () {
+      focusState = { zone: 0, row: 0, col: idx };
+      applyFocus();
+      activateFocused();
+    });
+  });
+  heroBtns.forEach(function (b, idx) {
+    b.addEventListener('click', function () {
+      focusState = { zone: 1, row: 0, col: idx };
+      applyFocus();
+      activateFocused();
+    });
+  });
+
+  // Expose O(1) control API to MainActivity.java
+  window.__tvui = {
+    key: function (dir) {
+      if (dir === 'enter') return activateFocused();
+      return move(dir);
+    },
+    onCatalog: function (data, sourceLabel) {
+      if (!data || !data.rows || !data.rows.length) {
+        if (!rawCatalog) {
+          emptyMsg.textContent = 'Could not load titles. Press Menu (Hold Back) to switch mirror or open Full Web.';
+        }
+        setStatus(false, 'Offline');
+        return;
+      }
+      var isFirst = !rawCatalog;
+      rawCatalog = data;
+      setStatus(true, sourceLabel || 'Synced');
+      if (isFirst || !rowsData.length) {
+        renderRows();
+      } else {
+        // Silent refresh without resetting user's scroll position!
+        var savedFocus = Object.assign({}, focusState);
+        renderRows();
+        focusState = savedFocus;
+        applyFocus(true);
+      }
+    },
+    onError: function (msg) {
+      if (!rawCatalog) {
+        emptyMsg.textContent = msg || 'Unable to reach Vidbox mirror.';
+      }
+      setStatus(false, 'Offline (cached)');
+    }
+  };
+
+  // Boot immediately from cached catalog (0ms wait!) then silently refresh in background
+  try {
+    if (window.VidboxBridge) {
+      var cached = window.VidboxBridge.getCachedCatalog();
+      if (cached && cached.length > 10) {
+        window.__tvui.onCatalog(JSON.parse(cached), 'Instant Cache');
+      }
+      window.VidboxBridge.refreshCatalog();
+    }
+  } catch (e) {}
+})();
+</script>
+</body>
+</html>

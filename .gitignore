@@ -1,0 +1,9 @@
+.gradle/
+**/build/
+local.properties
+.idea/
+*.iml
+*.bak
+*.tmp
+.DS_Store
+Thumbs.db

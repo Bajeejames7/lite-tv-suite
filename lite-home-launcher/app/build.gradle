@@ -1,0 +1,26 @@
+plugins {
+    id 'com.android.application'
+}
+
+android {
+    namespace 'com.bajee.tvlauncher'
+    compileSdk 36
+
+    defaultConfig {
+        applicationId "com.bajee.tvlauncher"
+        minSdk 21
+        targetSdk 36
+        versionCode 7
+        versionName "3.4"
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+        }
+    }
+}
+
+// Zero dependencies: sub-15 MB RAM, instant cold start
+dependencies {
+}

@@ -1,0 +1,7 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="32dp" android:height="32dp"
+    android:viewportWidth="24" android:viewportHeight="24">
+    <!-- Crisp SF-Symbols-style RAM Boost sparkle / bolt -->
+    <path android:fillColor="#FFFFFF"
+        android:pathData="M13.2,2.4C13.6,1.9 14.4,2.2 14.3,2.9L13.3,9.6H18.4C19.1,9.6 19.5,10.4 19.0,11.0L10.8,21.6C10.4,22.1 9.6,21.8 9.7,21.1L10.7,14.4H5.6C4.9,14.4 4.5,13.6 5.0,13.0L13.2,2.4Z"/>
+</vector>

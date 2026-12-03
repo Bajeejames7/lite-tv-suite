@@ -1,0 +1,8 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="32dp" android:height="32dp"
+    android:viewportWidth="24" android:viewportHeight="24">
+    <!-- Precision optically-centered Apple-style settings gear -->
+    <path android:fillColor="#FFFFFF" android:fillType="evenOdd"
+        android:pathData="M10.4,3.5H13.6L14.2,5.9C14.9,6.1 15.5,6.5 16.1,6.9L18.4,6.1L20.0,8.9L18.2,10.6C18.3,11.4 18.3,12.6 18.2,13.4L20.0,15.1L18.4,17.9L16.1,17.1C15.5,17.5 14.9,17.9 14.2,18.1L13.6,20.5H10.4L9.8,18.1C9.1,17.9 8.5,17.5 7.9,17.1L5.6,17.9L4.0,15.1L5.8,13.4C5.7,12.6 5.7,11.4 5.8,10.6L4.0,8.9L5.6,6.1L7.9,6.9C8.5,6.5 9.1,6.1 9.8,5.9L10.4,3.5Z
+                          M12,9.2A2.8,2.8 0,1 0,12 14.8A2.8,2.8 0,1 0,12 9.2Z"/>
+</vector>

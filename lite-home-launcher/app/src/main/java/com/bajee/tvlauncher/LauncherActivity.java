@@ -1,0 +1,1813 @@
+package com.bajee.tvlauncher;
+
+import android.app.Activity;
+import android.app.ActivityManager;
+import android.app.AlertDialog;
+import android.content.BroadcastReceiver;
+import android.content.ComponentCallbacks2;
+import android.content.ComponentName;
+import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
+import android.content.SharedPreferences;
+import android.content.pm.ActivityInfo;
+import android.content.pm.PackageManager;
+import android.content.pm.ResolveInfo;
+import android.content.res.Resources;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
+import android.graphics.Canvas;
+import android.graphics.Color;
+import android.graphics.LinearGradient;
+import android.graphics.Outline;
+import android.graphics.Paint;
+import android.graphics.Path;
+import android.graphics.PorterDuff;
+import android.graphics.RadialGradient;
+import android.graphics.Rect;
+import android.graphics.RectF;
+import android.graphics.Shader;
+import android.graphics.Typeface;
+import android.graphics.drawable.AdaptiveIconDrawable;
+import android.graphics.drawable.BitmapDrawable;
+import android.graphics.drawable.Drawable;
+import android.graphics.drawable.GradientDrawable;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.Environment;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.SystemClock;
+import android.provider.Settings;
+import android.text.InputType;
+import android.text.TextPaint;
+import android.text.TextUtils;
+import android.util.DisplayMetrics;
+import android.view.Gravity;
+import android.view.KeyEvent;
+import android.view.View;
+import android.view.ViewGroup;
+import android.view.ViewOutlineProvider;
+import android.view.Window;
+import android.view.WindowInsets;
+import android.view.WindowInsetsController;
+import android.view.animation.Interpolator;
+import android.view.animation.PathInterpolator;
+import android.widget.EditText;
+import android.widget.FrameLayout;
+import android.widget.ImageView;
+import android.widget.LinearLayout;
+import android.widget.TextView;
+import android.widget.Toast;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.File;
+import java.io.FileInputStream;
+import java.nio.charset.StandardCharsets;
+import java.text.SimpleDateFormat;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Calendar;
+import java.util.Collections;
+import java.util.Date;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Set;
+
+/**
+ * Lite Home v3 - tvOS-inspired, zero-dependency launcher.
+ *
+ * Smoothness: no ScrollViews at all. Rows and the page are moved with RenderThread-friendly
+ * translation animations, D-pad navigation is handled explicitly (row memory, edge bump,
+ * key-repeat throttling) so focus never "jumps" between sections.
+ *
+ * RAM: opaque RGB_565 tiles clipped by outlines, wallpaper at 1280x720 RGB_565, and all
+ * network/TLS work pushed into a short-lived ":net" process that exits when done.
+ */
+public class LauncherActivity extends Activity {
+
+    private static final String PREFS = "lite_launcher_prefs";
+    private static final String KEY_USER_NAME = "user_name";
+    private static final String KEY_CITY = "city_name";
+    private static final String KEY_PINNED = "pinned_pkgs";
+    private static final String KEY_HIDDEN = "hidden_pkgs";
+    private static final String KEY_WP_INDEX = "wp_index";
+    private static final String KEY_WP_AUTO_MIN = "wp_auto_min";
+    private static final String KEY_WP_LAST_SWAP = "wp_last_swap";
+
+    private static final long WEATHER_TTL_MS = 45L * 60L * 1000L;
+    private static final long BING_TTL_MS = 12L * 60L * 60L * 1000L;
+    private static final long NET_RETRY_MS = 10L * 60L * 1000L;
+
+    /** System/utility packages kept out of TV & Mobile rows (always reachable via Settings / All Apps). */
+    private static final Set<String> AUTO_EXCLUDED_ROWS = new HashSet<>(Arrays.asList(
+            "com.cultraview.setting",
+            "com.android.settings",
+            "com.gelab.devenab"
+    ));
+
+    private static final List<String> DEFAULT_ORDER = Arrays.asList(
+            "com.vidbox.tv",
+            "com.google.android.youtube.tv",
+            "org.smarttube.stable",
+            "com.plexapp.android",
+            "com.stremio.one",
+            "com.spotify.tv.android"
+    );
+
+    /** Apple TV / tvOS-style crisp ease-out curve: instant response, silk settle. */
+    private static final Interpolator EMPH = new PathInterpolator(0.16f, 1f, 0.3f, 1f);
+    private static final Interpolator SOFT = new PathInterpolator(0.25f, 0.1f, 0.25f, 1f);
+
+    private static final int ROW_QUICK = 0, ROW_TV = 1, ROW_MOBILE = 2, ROW_SETTINGS = 3;
+
+    private final Handler handler = new Handler(Looper.getMainLooper());
+    private SharedPreferences prefs;
+    private float density = 1f;
+
+    private ImageView wallpaperView, weatherIconView;
+    private Bitmap activeWallpaperBmp;
+    private TextView greetingView, clockView, dateView, weatherView, quickHintView;
+    private View weatherPill;
+    private SystemStatsView statsView;
+    private String weatherText = "";
+    private int weatherCode = -1;
+
+    private LinearLayout content;
+    private View header;
+    private final LinearLayout[] rows = new LinearLayout[4];
+    private final View[] sections = new View[4];
+    private final TextView[] titles = new TextView[4];
+    private final int[] lastIndex = new int[4];
+    private final float[] rowTargetX = new float[4];
+    private int currentRow = ROW_TV;
+    private long lastNavAt = 0L;
+
+    private final List<AppMeta> allAppsMeta = new ArrayList<>();
+    private final List<Bitmap> cardBitmaps = new ArrayList<>();
+    private boolean cardsReleased = false;
+    private boolean initialFocusDone = false;
+    private boolean receiversRegistered = false;
+    private boolean advanceWallpaperAfterList = false;
+    private long lastWeatherReq = 0L, lastBingReq = 0L;
+    private String pendingWallpaperTitle = null;
+
+    private final Runnable ticker = new Runnable() {
+        @Override
+        public void run() {
+            updateClockAndGreeting();
+            if (statsView != null) statsView.refreshStats();
+            maybeAutoRotateWallpaper();
+            handler.postDelayed(this, 2000L);
+        }
+    };
+
+    private final BroadcastReceiver pkgReceiver = new BroadcastReceiver() {
+        @Override
+        public void onReceive(Context context, Intent intent) {
+            loadAppsAsync();
+        }
+    };
+
+    private final BroadcastReceiver netReceiver = new BroadcastReceiver() {
+        @Override
+        public void onReceive(Context context, Intent intent) {
+            String what = intent.getStringExtra(NetService.EXTRA_WHAT);
+            boolean ok = intent.getBooleanExtra(NetService.EXTRA_OK, false);
+            if (NetService.WHAT_WEATHER.equals(what)) {
+                if (ok) { readWeatherFile(); updateClockAndGreeting(); }
+            } else if (NetService.WHAT_BING.equals(what)) {
+                if (advanceWallpaperAfterList) {
+                    advanceWallpaperAfterList = false;
+                    if (ok) nextWallpaper();
+                    else toast("Couldn't reach wallpaper server");
+                }
+            } else if (NetService.WHAT_WALLPAPER.equals(what)) {
+                if (ok) {
+                    loadWallpaperAsync(true);
+                    if (pendingWallpaperTitle != null) toast(pendingWallpaperTitle);
+                } else {
+                    toast("Couldn't download wallpaper (offline?)");
+                }
+                pendingWallpaperTitle = null;
+            }
+        }
+    };
+
+    private static final class AppMeta {
+        final String pkg, activity, label;
+        final boolean isLeanback;
+
+        AppMeta(String pkg, String activity, String label, boolean isLeanback) {
+            this.pkg = pkg;
+            this.activity = activity;
+            this.label = label;
+            this.isLeanback = isLeanback;
+        }
+    }
+
+    private static final class LoadedCard {
+        final AppMeta meta;
+        final Bitmap bmp;
+
+        LoadedCard(AppMeta meta, Bitmap bmp) {
+            this.meta = meta;
+            this.bmp = bmp;
+        }
+    }
+
+    /** Lays its single child out at its natural (unbounded) size; we move it with translation. */
+    private static final class Track extends FrameLayout {
+        final boolean vertical;
+
+        Track(Context c, boolean vertical) {
+            super(c);
+            this.vertical = vertical;
+            setClipChildren(false);
+            setClipToPadding(false);
+        }
+
+        @Override
+        protected void onMeasure(int wSpec, int hSpec) {
+            View c = getChildAt(0);
+            int w = MeasureSpec.getSize(wSpec);
+            if (c == null) {
+                setMeasuredDimension(w, vertical ? MeasureSpec.getSize(hSpec) : 0);
+                return;
+            }
+            if (vertical) {
+                c.measure(MeasureSpec.makeMeasureSpec(w, MeasureSpec.EXACTLY),
+                        MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED));
+                setMeasuredDimension(w, MeasureSpec.getSize(hSpec));
+            } else {
+                c.measure(MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED),
+                        MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED));
+                setMeasuredDimension(w, c.getMeasuredHeight());
+            }
+        }
+
+        @Override
+        protected void onLayout(boolean changed, int l, int t, int r, int b) {
+            View c = getChildAt(0);
+            if (c != null) c.layout(0, 0, c.getMeasuredWidth(), c.getMeasuredHeight());
+        }
+    }
+
+    // =====================================================================================
+    // Lifecycle
+    // =====================================================================================
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        density = getResources().getDisplayMetrics().density;
+        prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+
+        buildUi();
+        hideSystemBars();
+        readWeatherFile();
+        updateClockAndGreeting();
+        loadWallpaperAsync(false);
+        loadAppsAsync();
+
+        IntentFilter pf = new IntentFilter();
+        pf.addAction(Intent.ACTION_PACKAGE_ADDED);
+        pf.addAction(Intent.ACTION_PACKAGE_REMOVED);
+        pf.addAction(Intent.ACTION_PACKAGE_REPLACED);
+        pf.addDataScheme("package");
+        registerReceiver(pkgReceiver, pf);
+
+        IntentFilter nf = new IntentFilter(NetService.ACTION_DONE);
+        if (Build.VERSION.SDK_INT >= 33) registerReceiver(netReceiver, nf, Context.RECEIVER_NOT_EXPORTED);
+        else registerReceiver(netReceiver, nf);
+        receiversRegistered = true;
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        // HOME pressed while already home -> glide back to the start, like tvOS.
+        goToStart();
+    }
+
+    @Override
+    protected void onStart() {
+        super.onStart();
+        if (activeWallpaperBmp == null) loadWallpaperAsync(false);
+        if (cardsReleased) {
+            cardsReleased = false;
+            loadAppsAsync();
+        }
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        hideSystemBars();
+        handler.removeCallbacks(ticker);
+        handler.post(ticker);
+        maybeRefreshNet();
+    }
+
+    @Override
+    protected void onPause() {
+        super.onPause();
+        handler.removeCallbacks(ticker);
+    }
+
+    @Override
+    public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        // Home is hidden and the system is under pressure: hand everything back to the video app.
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND) {
+            releaseWallpaper();
+        }
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_MODERATE && !hasWindowFocus()) {
+            releaseCards();
+        }
+    }
+
+    @Override
+    protected void onDestroy() {
+        handler.removeCallbacksAndMessages(null);
+        releaseWallpaper();
+        releaseCards();
+        if (receiversRegistered) {
+            try { unregisterReceiver(pkgReceiver); } catch (Exception ignored) { }
+            try { unregisterReceiver(netReceiver); } catch (Exception ignored) { }
+            receiversRegistered = false;
+        }
+        super.onDestroy();
+    }
+
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (hasFocus) hideSystemBars();
+    }
+
+    // =====================================================================================
+    // UI construction
+    // =====================================================================================
+
+    private void buildUi() {
+        FrameLayout root = new FrameLayout(this);
+        root.setBackgroundColor(Color.parseColor("#05070B"));
+
+        wallpaperView = new ImageView(this);
+        wallpaperView.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        wallpaperView.setScaleX(1.04f);
+        wallpaperView.setScaleY(1.04f);
+        wallpaperView.setAlpha(0f);
+        root.addView(wallpaperView, matchParent());
+
+        // Balanced Apple TV cinema scrim: protects top & bottom widgets on bright wallpapers
+        // while keeping the scenic center rich and luminous.
+        View scrim = new View(this);
+        scrim.setBackground(new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, new int[]{
+                Color.parseColor("#8C04070D"), Color.parseColor("#2404070D"),
+                Color.parseColor("#4D04070D"), Color.parseColor("#CC04070D")}));
+        root.addView(scrim, matchParent());
+
+        Track page = new Track(this, true);
+        content = new LinearLayout(this);
+        content.setOrientation(LinearLayout.VERTICAL);
+        content.setPadding(dp(56), dp(26), dp(56), dp(64));
+        content.setClipChildren(false);
+        content.setClipToPadding(false);
+        page.addView(content);
+        root.addView(page, matchParent());
+
+        header = buildHeader();
+        content.addView(header, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        sections[ROW_QUICK] = header;
+
+        sections[ROW_TV] = buildSection(ROW_TV, "TV Apps", 22, dp(10));
+        sections[ROW_MOBILE] = buildSection(ROW_MOBILE, "Mobile Apps", 4, dp(10));
+        sections[ROW_SETTINGS] = buildSection(ROW_SETTINGS, "Settings", 6, dp(10));
+
+        buildSettingsTiles();
+        setContentView(root);
+    }
+
+    private View buildHeader() {
+        LinearLayout top = new LinearLayout(this);
+        top.setOrientation(LinearLayout.HORIZONTAL);
+        top.setClipChildren(false);
+
+        LinearLayout left = new LinearLayout(this);
+        left.setOrientation(LinearLayout.VERTICAL);
+
+        // Executive dark frosted greeting pill — crisp & legible over any wallpaper
+        LinearLayout greetPill = new LinearLayout(this);
+        greetPill.setOrientation(LinearLayout.HORIZONTAL);
+        greetPill.setGravity(Gravity.CENTER_VERTICAL);
+        greetPill.setBackground(roundRect(Color.parseColor("#BD0A0F18"), 20, 1, Color.parseColor("#42FFFFFF")));
+        greetPill.setPadding(dp(12), dp(5), dp(14), dp(5));
+
+        View dot = new View(this);
+        dot.setBackground(pill(Color.parseColor("#6CF2C2"), 0, 0));
+        LinearLayout.LayoutParams dotLp = new LinearLayout.LayoutParams(dp(7), dp(7));
+        dotLp.rightMargin = dp(8);
+        greetPill.addView(dot, dotLp);
+
+        greetingView = new TextView(this);
+        greetingView.setTextColor(Color.parseColor("#F5F8FF"));
+        greetingView.setTextSize(14f);
+        greetingView.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        greetingView.setLetterSpacing(0.02f);
+        greetPill.addView(greetingView);
+        left.addView(greetPill, wrap());
+
+        clockView = new TextView(this);
+        clockView.setTextColor(Color.WHITE);
+        clockView.setTextSize(70f);
+        clockView.setTypeface(Typeface.create("sans-serif-light", Typeface.NORMAL));
+        clockView.setIncludeFontPadding(false);
+        clockView.setLetterSpacing(-0.02f);
+        strongShadow(clockView);
+        LinearLayout.LayoutParams clp = wrap();
+        clp.topMargin = dp(4);
+        left.addView(clockView, clp);
+
+        // Date + Dark Frosted Weather Pill with Dynamic Weather Icon
+        LinearLayout metaRow = new LinearLayout(this);
+        metaRow.setOrientation(LinearLayout.HORIZONTAL);
+        metaRow.setGravity(Gravity.CENTER_VERTICAL);
+
+        dateView = new TextView(this);
+        dateView.setTextColor(Color.parseColor("#F5F8FF"));
+        dateView.setTextSize(15f);
+        dateView.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        strongShadow(dateView);
+        metaRow.addView(dateView, wrap());
+
+        LinearLayout wxPill = new LinearLayout(this);
+        wxPill.setOrientation(LinearLayout.HORIZONTAL);
+        wxPill.setGravity(Gravity.CENTER_VERTICAL);
+        wxPill.setBackground(roundRect(Color.parseColor("#BD0A0F18"), 16, 1, Color.parseColor("#3DFFFFFF")));
+        wxPill.setPadding(dp(10), dp(4), dp(12), dp(4));
+
+        weatherIconView = new ImageView(this);
+        weatherIconView.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        LinearLayout.LayoutParams wiLp = new LinearLayout.LayoutParams(dp(19), dp(19));
+        wiLp.rightMargin = dp(6);
+        wxPill.addView(weatherIconView, wiLp);
+
+        weatherView = new TextView(this);
+        weatherView.setTextColor(Color.parseColor("#F5F8FF"));
+        weatherView.setTextSize(13.5f);
+        weatherView.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        wxPill.addView(weatherView, wrap());
+
+        weatherPill = wxPill;
+        LinearLayout.LayoutParams wxLp = wrap();
+        wxLp.leftMargin = dp(12);
+        metaRow.addView(wxPill, wxLp);
+
+        LinearLayout.LayoutParams dlp = wrap();
+        dlp.topMargin = dp(4);
+        left.addView(metaRow, dlp);
+
+        top.addView(left, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        LinearLayout right = new LinearLayout(this);
+        right.setOrientation(LinearLayout.VERTICAL);
+        right.setGravity(Gravity.END);
+        right.setClipChildren(false);
+
+        LinearLayout quickBarWrap = new LinearLayout(this);
+        quickBarWrap.setOrientation(LinearLayout.HORIZONTAL);
+        quickBarWrap.setGravity(Gravity.CENTER_VERTICAL | Gravity.END);
+        quickBarWrap.setClipChildren(false);
+
+        quickHintView = new TextView(this);
+        quickHintView.setTextColor(Color.WHITE);
+        quickHintView.setTextSize(12.5f);
+        quickHintView.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        quickHintView.setBackground(roundRect(Color.parseColor("#CC0A0F18"), 14, 1, Color.parseColor("#38FFFFFF")));
+        quickHintView.setPadding(dp(10), dp(4), dp(10), dp(4));
+        quickHintView.setAlpha(0f);
+        LinearLayout.LayoutParams hlp = wrap();
+        hlp.rightMargin = dp(8);
+        quickBarWrap.addView(quickHintView, hlp);
+
+        LinearLayout quick = new LinearLayout(this);
+        quick.setOrientation(LinearLayout.HORIZONTAL);
+        quick.setGravity(Gravity.END);
+        quick.setClipChildren(false);
+        rows[ROW_QUICK] = quick;
+        quick.addView(makeQuickButton(R.drawable.ic_clean, "Boost RAM", v -> cleanRam()));
+        quick.addView(makeQuickButton(R.drawable.ic_wallpaper, "Next Wallpaper", v -> nextWallpaper()));
+        quick.addView(makeQuickButton(R.drawable.ic_wifi, "Wi-Fi", v -> openSettingsAction(Settings.ACTION_WIFI_SETTINGS)));
+        quick.addView(makeQuickButton(R.drawable.ic_bluetooth, "Bluetooth", v -> openBluetoothSettings()));
+        quickBarWrap.addView(quick, wrap());
+
+        LinearLayout.LayoutParams qlp = wrap();
+        qlp.bottomMargin = dp(12);
+        right.addView(quickBarWrap, qlp);
+
+        statsView = new SystemStatsView(this);
+        right.addView(statsView, new LinearLayout.LayoutParams(dp(282), dp(116)));
+
+        top.addView(right, wrap());
+        return top;
+    }
+
+    private View buildSection(int rowIdx, String title, int topMarginDp, int bottomPad) {
+        LinearLayout sec = new LinearLayout(this);
+        sec.setOrientation(LinearLayout.VERTICAL);
+        sec.setClipChildren(false);
+        sec.setClipToPadding(false);
+
+        TextView t = new TextView(this);
+        t.setText(title);
+        t.setTextColor(Color.WHITE);
+        t.setAlpha(0.6f);
+        t.setTextSize(17f);
+        t.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        t.setLetterSpacing(0.02f);
+        softShadow(t);
+        titles[rowIdx] = t;
+        sec.addView(t, wrap());
+
+        Track track = new Track(this, false);
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setClipChildren(false);
+        row.setClipToPadding(false);
+        row.setPadding(0, dp(16), dp(56), bottomPad);
+        track.addView(row);
+        rows[rowIdx] = row;
+        sec.addView(track, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.topMargin = dp(topMarginDp);
+        content.addView(sec, lp);
+        return sec;
+    }
+
+    private View makeQuickButton(int iconRes, String desc, View.OnClickListener onClick) {
+        final ImageView btn = new ImageView(this);
+        btn.setImageResource(iconRes);
+        btn.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        btn.setPadding(dp(10), dp(10), dp(10), dp(10));
+        btn.setContentDescription(desc);
+        btn.setFocusable(true);
+        btn.setClickable(true);
+        final GradientDrawable idle = pill(Color.parseColor("#C20A0F18"), 1, Color.parseColor("#45FFFFFF"));
+        final GradientDrawable focused = pill(Color.parseColor("#FAFFFFFF"), 0, 0);
+        btn.setBackground(idle);
+        btn.setOutlineProvider(ViewOutlineProvider.BACKGROUND);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(42), dp(42));
+        lp.leftMargin = dp(12);
+        btn.setLayoutParams(lp);
+        btn.setOnFocusChangeListener((v, f) -> {
+            btn.setBackground(f ? focused : idle);
+            if (f) btn.setColorFilter(Color.parseColor("#111318"), PorterDuff.Mode.SRC_IN);
+            else btn.clearColorFilter();
+            v.animate().scaleX(f ? 1.16f : 1f).scaleY(f ? 1.16f : 1f)
+                    .translationZ(f ? dp(12) : 0).setDuration(220L).setInterpolator(EMPH).start();
+            if (f) {
+                if (quickHintView != null) {
+                    quickHintView.setText(desc);
+                    quickHintView.animate().alpha(0.95f).setDuration(180L).start();
+                }
+                onItemFocused(ROW_QUICK, v);
+            } else if (quickHintView != null && rowIndexOf(getCurrentFocus()) != ROW_QUICK) {
+                quickHintView.animate().alpha(0f).setDuration(150L).start();
+            }
+        });
+        btn.setOnClickListener(v -> pressThen(v, 1.16f, () -> onClick.onClick(v)));
+        return btn;
+    }
+
+    private void buildSettingsTiles() {
+        LinearLayout row = rows[ROW_SETTINGS];
+        row.removeAllViews();
+        row.addView(makeSettingsTile(R.drawable.ic_apps, "All Apps", v -> showAllAppsDialog()));
+        row.addView(makeSettingsTile(R.drawable.ic_tv, "Inputs", v -> openSettingsAction("com.android.tv.action.VIEW_INPUTS")));
+        row.addView(makeSettingsTile(R.drawable.ic_wifi, "Wi-Fi", v -> openSettingsAction(Settings.ACTION_WIFI_SETTINGS)));
+        row.addView(makeSettingsTile(R.drawable.ic_bluetooth, "Bluetooth", v -> openBluetoothSettings()));
+        row.addView(makeSettingsTile(R.drawable.ic_settings, "TV Settings", v -> openSettingsAction(Settings.ACTION_SETTINGS)));
+        row.addView(makeSettingsTile(R.drawable.ic_sliders, "Home Options", v -> showLauncherOptions()));
+    }
+
+    private View makeSettingsTile(int iconRes, String title, View.OnClickListener onClick) {
+        final LinearLayout tile = new LinearLayout(this);
+        tile.setOrientation(LinearLayout.VERTICAL);
+        tile.setGravity(Gravity.CENTER);
+        tile.setFocusable(true);
+        tile.setClickable(true);
+        final GradientDrawable idle = roundRect(Color.parseColor("#C20A0F18"), 16, 1, Color.parseColor("#3DFFFFFF"));
+        final GradientDrawable focused = roundRect(Color.parseColor("#FAFFFFFF"), 16, 0, 0);
+        tile.setBackground(idle);
+        tile.setOutlineProvider(ViewOutlineProvider.BACKGROUND);
+
+        final ImageView icon = new ImageView(this);
+        icon.setImageResource(iconRes);
+        tile.addView(icon, new LinearLayout.LayoutParams(dp(28), dp(28)));
+
+        final TextView label = new TextView(this);
+        label.setText(title);
+        label.setTextColor(Color.parseColor("#F5FFFFFF"));
+        label.setTextSize(13f);
+        label.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        label.setSingleLine(true);
+        LinearLayout.LayoutParams llp = wrap();
+        llp.topMargin = dp(8);
+        tile.addView(label, llp);
+
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(134), dp(88));
+        lp.rightMargin = dp(20);
+        tile.setLayoutParams(lp);
+
+        tile.setOnFocusChangeListener((v, f) -> {
+            tile.setBackground(f ? focused : idle);
+            if (f) icon.setColorFilter(Color.parseColor("#111318"), PorterDuff.Mode.SRC_IN);
+            else icon.clearColorFilter();
+            label.setTextColor(f ? Color.parseColor("#111318") : Color.parseColor("#F5FFFFFF"));
+            v.animate().scaleX(f ? 1.11f : 1f).scaleY(f ? 1.11f : 1f)
+                    .translationZ(f ? dp(18) : 0).setDuration(240L).setInterpolator(EMPH).start();
+            if (f) onItemFocused(ROW_SETTINGS, v);
+        });
+        tile.setOnClickListener(v -> pressThen(v, 1.11f, () -> onClick.onClick(v)));
+        return tile;
+    }
+
+    /** tvOS-style glass app tile: subtle resting sheen, dramatic lift + crisp white halo + specular flare on focus. */
+    private View makeAppCell(final LoadedCard lc, final int rowIdx, int wDp, int hDp) {
+        final LinearLayout cell = new LinearLayout(this);
+        cell.setOrientation(LinearLayout.VERTICAL);
+        cell.setClipChildren(false);
+        cell.setFocusable(true);
+        cell.setClickable(true);
+        cell.setLongClickable(true);
+
+        final FrameLayout art = new FrameLayout(this);
+        final int radius = dp(16);
+        art.setOutlineProvider(new ViewOutlineProvider() {
+            @Override
+            public void getOutline(View view, Outline outline) {
+                outline.setRoundRect(0, 0, view.getWidth(), view.getHeight(), radius);
+            }
+        });
+        art.setClipToOutline(true);
+        art.setBackgroundColor(Color.parseColor("#181D29"));
+        art.setElevation(dp(4));
+
+        if (lc.bmp != null) {
+            ImageView iv = new ImageView(this);
+            iv.setScaleType(ImageView.ScaleType.FIT_XY);
+            iv.setImageBitmap(lc.bmp);
+            art.addView(iv, matchParent());
+        } else {
+            TextView fb = new TextView(this);
+            fb.setText(lc.meta.label);
+            fb.setTextColor(Color.WHITE);
+            fb.setTextSize(17f);
+            fb.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+            fb.setGravity(Gravity.CENTER);
+            art.addView(fb, matchParent());
+        }
+
+        // Subtle resting hairline border so dark cards (Plex, Stremio, Vidbox) pop off any wallpaper
+        View idleRim = new View(this);
+        idleRim.setBackground(roundRect(Color.TRANSPARENT, 16, 1, Color.parseColor("#33FFFFFF")));
+        art.addView(idleRim, matchParent());
+
+        // Apple TV top specular highlight + luminous pure-white focus frame
+        final View sheen = new View(this);
+        sheen.setBackground(new GradientDrawable(GradientDrawable.Orientation.TL_BR, new int[]{
+                Color.parseColor("#40FFFFFF"), Color.parseColor("#0DFFFFFF"), Color.TRANSPARENT}));
+        sheen.setAlpha(0f);
+        art.addView(sheen, matchParent());
+
+        final View rim = new View(this);
+        rim.setBackground(roundRect(Color.TRANSPARENT, 16, 3, Color.WHITE));
+        rim.setAlpha(0f);
+        art.addView(rim, matchParent());
+
+        cell.addView(art, new LinearLayout.LayoutParams(dp(wDp), dp(hDp)));
+
+        final TextView label = new TextView(this);
+        label.setText(lc.meta.label);
+        label.setTextColor(Color.WHITE);
+        label.setTextSize(15f);
+        label.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        label.setGravity(Gravity.CENTER_HORIZONTAL);
+        label.setSingleLine(true);
+        label.setEllipsize(TextUtils.TruncateAt.END);
+        label.setAlpha(0f);
+        softShadow(label);
+        LinearLayout.LayoutParams llp = new LinearLayout.LayoutParams(dp(wDp), ViewGroup.LayoutParams.WRAP_CONTENT);
+        llp.topMargin = dp(11);
+        cell.addView(label, llp);
+
+        LinearLayout.LayoutParams lp = wrap();
+        lp.rightMargin = dp(24);
+        cell.setLayoutParams(lp);
+
+        cell.setOnFocusChangeListener((v, f) -> {
+            art.animate().scaleX(f ? 1.11f : 1f).scaleY(f ? 1.11f : 1f)
+                    .translationZ(f ? dp(24) : 0)
+                    .setDuration(f ? 260L : 210L).setInterpolator(EMPH).start();
+            sheen.animate().alpha(f ? 1f : 0f).setDuration(220L).setInterpolator(SOFT).start();
+            rim.animate().alpha(f ? 1f : 0f).setDuration(180L).start();
+            label.animate().alpha(f ? 1f : 0f).translationY(f ? dp(hDp) * 0.055f + dp(2) : 0f)
+                    .setDuration(f ? 250L : 140L).setInterpolator(EMPH).start();
+            if (f) onItemFocused(rowIdx, v);
+        });
+        cell.setOnClickListener(v -> pressThen(art, 1.11f, () -> launchApp(lc.meta)));
+        cell.setOnLongClickListener(v -> {
+            showAppOptionsDialog(lc.meta);
+            return true;
+        });
+        return cell;
+    }
+
+    // =====================================================================================
+    // Navigation & motion
+    // =====================================================================================
+
+    private int rowIndexOf(View v) {
+        if (v == null) return -1;
+        for (int i = 0; i < rows.length; i++) {
+            if (rows[i] != null && v.getParent() == rows[i]) return i;
+        }
+        return -1;
+    }
+
+    private boolean rowUsable(int r) {
+        return rows[r] != null && rows[r].getChildCount() > 0
+                && sections[r].getVisibility() == View.VISIBLE;
+    }
+
+    private boolean navigate(int keyCode, KeyEvent ev) {
+        View f = getCurrentFocus();
+        int r = rowIndexOf(f);
+        if (r < 0) {
+            focusDefault();
+            return true;
+        }
+        boolean vertical = keyCode == KeyEvent.KEYCODE_DPAD_UP || keyCode == KeyEvent.KEYCODE_DPAD_DOWN;
+        long now = SystemClock.uptimeMillis();
+        // Holding a key glides at a calm, steady Apple TV cadence instead of jumping.
+        if (ev.getRepeatCount() > 0 && now - lastNavAt < (vertical ? 220L : 95L)) return true;
+        lastNavAt = now;
+
+        LinearLayout row = rows[r];
+        int i = row.indexOfChild(f);
+        switch (keyCode) {
+            case KeyEvent.KEYCODE_DPAD_LEFT:
+                if (i > 0) row.getChildAt(i - 1).requestFocus();
+                else bump(f, -1, false);
+                return true;
+            case KeyEvent.KEYCODE_DPAD_RIGHT:
+                if (i < row.getChildCount() - 1) row.getChildAt(i + 1).requestFocus();
+                else bump(f, 1, false);
+                return true;
+            default:
+                int dir = keyCode == KeyEvent.KEYCODE_DPAD_DOWN ? 1 : -1;
+                int nr = r + dir;
+                while (nr >= 0 && nr < rows.length && !rowUsable(nr)) nr += dir;
+                if (nr < 0 || nr >= rows.length) {
+                    bump(f, dir, true);
+                    return true;
+                }
+                lastIndex[r] = i;
+                int idx = Math.max(0, Math.min(lastIndex[nr], rows[nr].getChildCount() - 1));
+                rows[nr].getChildAt(idx).requestFocus();
+                return true;
+        }
+    }
+
+    private void onItemFocused(int r, View v) {
+        LinearLayout row = rows[r];
+        lastIndex[r] = row.indexOfChild(v);
+        if (r != currentRow) {
+            currentRow = r;
+            scrollPageTo(r);
+        }
+        if (r != ROW_QUICK) scrollRowTo(r, v);
+        for (int i = 1; i < titles.length; i++) {
+            if (titles[i] != null) {
+                titles[i].animate().alpha(i == r ? 1f : 0.6f).setDuration(220L).start();
+            }
+        }
+    }
+
+    private void scrollRowTo(int r, View cell) {
+        LinearLayout row = rows[r];
+        View track = (View) row.getParent();
+        int w = track.getWidth();
+        if (w <= 0 || cell.getWidth() == 0) {
+            cell.post(() -> { if (cell.getWidth() > 0) scrollRowTo(r, cell); });
+            return;
+        }
+        float t = rowTargetX[r];
+        int idx = row.indexOfChild(cell);
+        int left = cell.getLeft(), right = cell.getRight();
+        int cellCenter = (left + right) / 2;
+        if (idx == 0) {
+            t = 0;
+        } else {
+            // Smooth Apple TV carousel: keep focused item gently centered once past the start
+            float desired = w * 0.42f - cellCenter;
+            int margin = dp(72);
+            if (left + desired < margin) desired = margin - left;
+            if (right + desired > w - margin) desired = w - margin - right;
+            t = desired;
+        }
+        float minT = Math.min(0, w - row.getWidth());
+        t = Math.max(minT, Math.min(0, t));
+        if (Math.abs(t - rowTargetX[r]) > 0.5f) {
+            rowTargetX[r] = t;
+            row.animate().translationX(t).setDuration(360L).setInterpolator(EMPH).start();
+        }
+    }
+
+    private float pageTargetY = 0f;
+
+    /** Moves the whole page only as much as needed to keep the focused section fully in view. */
+    private void scrollPageTo(int r) {
+        View page = (View) content.getParent();
+        int vh = page.getHeight();
+        if (vh <= 0 || content.getHeight() <= 0) {
+            content.post(() -> { if (content.getHeight() > 0 && currentRow == r) scrollPageTo(r); });
+            return;
+        }
+        int maxShift = Math.max(0, content.getHeight() - vh);
+        float ty = pageTargetY;
+        if (r <= ROW_TV) {
+            ty = 0f;
+        } else {
+            int margin = dp(26);
+            View sec = sections[r];
+            if (sec.getBottom() + ty > vh - margin) ty = vh - margin - sec.getBottom();
+            if (sec.getTop() + ty < margin) ty = margin - sec.getTop();
+        }
+        ty = Math.max(-maxShift, Math.min(0f, ty));
+        pageTargetY = ty;
+        content.animate().translationY(ty).setDuration(400L).setInterpolator(EMPH).start();
+        header.animate().alpha(ty < -dp(24) ? 0.3f : 1f).setDuration(300L).start();
+        // Subtle Apple TV depth parallax on the wallpaper
+        if (wallpaperView != null) {
+            float parallax = ty * 0.08f;
+            float wpScale = ty < -dp(24) ? 1.0f : 1.04f;
+            wallpaperView.animate().translationY(parallax).scaleX(wpScale).scaleY(wpScale)
+                    .setDuration(460L).setInterpolator(EMPH).start();
+        }
+    }
+
+    /** Gentle rubber-band nudge when you hit the end of a row (other running props keep going). */
+    private void bump(View v, int dir, boolean vertical) {
+        if (v == null) return;
+        float d = dp(8) * dir;
+        v.animate().translationX(vertical ? 0 : d).translationY(vertical ? d : 0).setDuration(70L)
+                .setInterpolator(SOFT)
+                .withEndAction(() -> v.animate().translationX(0).translationY(0)
+                        .setDuration(180L).setInterpolator(EMPH).start())
+                .start();
+    }
+
+    /** Quick tactile "press in" before acting - the tvOS click feel. */
+    private void pressThen(View target, float restScale, Runnable action) {
+        target.animate().scaleX(restScale * 0.94f).scaleY(restScale * 0.94f).setDuration(70L)
+                .setInterpolator(SOFT)
+                .withEndAction(() -> {
+                    target.animate().scaleX(restScale).scaleY(restScale).setDuration(160L)
+                            .setInterpolator(EMPH).start();
+                    action.run();
+                }).start();
+    }
+
+    private void focusDefault() {
+        if (rowUsable(ROW_TV)) rows[ROW_TV].getChildAt(Math.min(lastIndex[ROW_TV],
+                rows[ROW_TV].getChildCount() - 1)).requestFocus();
+        else if (rowUsable(ROW_MOBILE)) rows[ROW_MOBILE].getChildAt(0).requestFocus();
+        else if (rowUsable(ROW_SETTINGS)) rows[ROW_SETTINGS].getChildAt(0).requestFocus();
+    }
+
+    private void goToStart() {
+        Arrays.fill(lastIndex, 0);
+        for (int r = 0; r < rows.length; r++) {
+            rowTargetX[r] = 0;
+            if (rows[r] != null) rows[r].animate().translationX(0).setDuration(380L).setInterpolator(EMPH).start();
+        }
+        currentRow = -1;
+        focusDefault();
+        if (currentRow == -1) {
+            currentRow = ROW_TV;
+            scrollPageTo(ROW_TV);
+        }
+    }
+
+    @Override
+    public boolean dispatchKeyEvent(KeyEvent event) {
+        if (event.getAction() == KeyEvent.ACTION_DOWN) {
+            switch (event.getKeyCode()) {
+                case KeyEvent.KEYCODE_DPAD_LEFT:
+                case KeyEvent.KEYCODE_DPAD_RIGHT:
+                case KeyEvent.KEYCODE_DPAD_UP:
+                case KeyEvent.KEYCODE_DPAD_DOWN:
+                    return navigate(event.getKeyCode(), event);
+                case KeyEvent.KEYCODE_MENU:
+                    showLauncherOptions();
+                    return true;
+                case KeyEvent.KEYCODE_BACK:
+                    goToStart();
+                    return true;
+                default:
+                    break;
+            }
+        }
+        return super.dispatchKeyEvent(event);
+    }
+
+    // =====================================================================================
+    // Wallpaper (1280x720 RGB_565, crossfaded)
+    // =====================================================================================
+
+    private void loadWallpaperAsync(final boolean crossfade) {
+        new Thread(() -> {
+            Bitmap bmp = decodeOptimalWallpaper();
+            handler.post(() -> setWallpaperBitmap(bmp, crossfade));
+        }, "lite-wp").start();
+    }
+
+    private Bitmap decodeOptimalWallpaper() {
+        BitmapFactory.Options opts = new BitmapFactory.Options();
+        opts.inPreferredConfig = Bitmap.Config.RGB_565;
+        File dl = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
+        for (File f : new File[]{new File(dl, "wallpaper.jpg"), new File(dl, "wallpaper.png")}) {
+            Bitmap b = decodeFileScaled(f, 960, opts);
+            if (b != null) return b;
+        }
+        Bitmap b = decodeFileScaled(new File(getFilesDir(), NetService.FILE_WALLPAPER), 960, opts);
+        if (b != null) return b;
+        opts.inSampleSize = 1;
+        try {
+            return BitmapFactory.decodeResource(getResources(), R.drawable.wallpaper_default, opts);
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    private static Bitmap decodeFileScaled(File f, int targetW, BitmapFactory.Options opts) {
+        if (f == null || !f.exists() || f.length() < 4096) return null;
+        try {
+            BitmapFactory.Options bounds = new BitmapFactory.Options();
+            bounds.inJustDecodeBounds = true;
+            BitmapFactory.decodeFile(f.getAbsolutePath(), bounds);
+            int sample = 1;
+            while (bounds.outWidth / (sample * 2) >= targetW) sample *= 2;
+            opts.inSampleSize = sample;
+            return BitmapFactory.decodeFile(f.getAbsolutePath(), opts);
+        } catch (Throwable e) {
+            return null;
+        }
+    }
+
+    private void setWallpaperBitmap(final Bitmap next, boolean crossfade) {
+        if (next == null || wallpaperView == null) return;
+        if (crossfade && wallpaperView.getAlpha() > 0f) {
+            wallpaperView.animate().alpha(0f).setDuration(220L).setInterpolator(SOFT)
+                    .withEndAction(() -> applyWallpaper(next)).start();
+        } else {
+            applyWallpaper(next);
+        }
+    }
+
+    private void applyWallpaper(Bitmap next) {
+        Bitmap prev = activeWallpaperBmp;
+        activeWallpaperBmp = next;
+        wallpaperView.setImageBitmap(next);
+        wallpaperView.animate().alpha(1f).setDuration(450L).setInterpolator(SOFT).start();
+        if (prev != null && prev != next && !prev.isRecycled()) prev.recycle();
+    }
+
+    private void releaseWallpaper() {
+        if (wallpaperView != null) {
+            wallpaperView.setImageDrawable(null);
+            wallpaperView.setAlpha(0f);
+        }
+        if (activeWallpaperBmp != null && !activeWallpaperBmp.isRecycled()) activeWallpaperBmp.recycle();
+        activeWallpaperBmp = null;
+    }
+
+    private void nextWallpaper() {
+        nextWallpaperInternal(false);
+    }
+
+    private void maybeAutoRotateWallpaper() {
+        int mins = prefs.getInt(KEY_WP_AUTO_MIN, 30); // default: auto-rotate every 30 minutes
+        if (mins <= 0) return;
+        long now = System.currentTimeMillis();
+        long last = prefs.getLong(KEY_WP_LAST_SWAP, 0L);
+        if (last == 0L) {
+            prefs.edit().putLong(KEY_WP_LAST_SWAP, now).apply();
+            return;
+        }
+        if (now - last >= mins * 60_000L) {
+            prefs.edit().putLong(KEY_WP_LAST_SWAP, now).apply();
+            nextWallpaperInternal(true);
+        }
+    }
+
+    private void nextWallpaperInternal(boolean silent) {
+        File list = new File(getFilesDir(), NetService.FILE_BING);
+        String raw = readSmallFile(list);
+        if (raw == null || raw.isEmpty()) {
+            if (!silent) toast("Fetching HD wallpapers\u2026");
+            advanceWallpaperAfterList = true;
+            requestNet(NetService.WHAT_BING, null);
+            return;
+        }
+        try {
+            JSONArray arr = new JSONArray(raw);
+            if (arr.length() == 0) return;
+            int idx = (prefs.getInt(KEY_WP_INDEX, -1) + 1) % arr.length();
+            prefs.edit()
+                    .putInt(KEY_WP_INDEX, idx)
+                    .putLong(KEY_WP_LAST_SWAP, System.currentTimeMillis())
+                    .apply();
+            JSONObject item = arr.getJSONObject(idx);
+            pendingWallpaperTitle = silent ? null : item.optString("title", "HD Wallpaper");
+            if (!silent) toast("Loading wallpaper\u2026");
+            requestNet(NetService.WHAT_WALLPAPER, item.getString("url"));
+        } catch (Exception ignored) { }
+    }
+
+    // =====================================================================================
+    // Network (delegated to the :net process)
+    // =====================================================================================
+
+    private void requestNet(String what, String url) {
+        try {
+            Intent i = new Intent(this, NetService.class).putExtra(NetService.EXTRA_WHAT, what);
+            if (url != null) i.putExtra(NetService.EXTRA_URL, url);
+            startService(i);
+        } catch (Exception ignored) { }
+    }
+
+    private void maybeRefreshNet() {
+        long now = System.currentTimeMillis();
+        File wf = new File(getFilesDir(), NetService.FILE_WEATHER);
+        if ((!wf.exists() || now - wf.lastModified() > WEATHER_TTL_MS) && now - lastWeatherReq > NET_RETRY_MS) {
+            lastWeatherReq = now;
+            requestNet(NetService.WHAT_WEATHER, null);
+        }
+        File bf = new File(getFilesDir(), NetService.FILE_BING);
+        if ((!bf.exists() || now - bf.lastModified() > BING_TTL_MS) && now - lastBingReq > NET_RETRY_MS) {
+            lastBingReq = now;
+            requestNet(NetService.WHAT_BING, null);
+        }
+    }
+
+    private void readWeatherFile() {
+        String s = readSmallFile(new File(getFilesDir(), NetService.FILE_WEATHER));
+        if (s == null || s.trim().isEmpty()) {
+            weatherText = "";
+            weatherCode = -1;
+            return;
+        }
+        s = s.trim();
+        int sep = s.indexOf('|');
+        if (sep > 0) {
+            try { weatherCode = Integer.parseInt(s.substring(0, sep).trim()); } catch (Exception e) { weatherCode = -1; }
+            weatherText = s.substring(sep + 1).trim();
+        } else {
+            weatherText = s;
+            weatherCode = inferWeatherCode(s);
+        }
+    }
+
+    private static int inferWeatherCode(String s) {
+        String low = s.toLowerCase(Locale.US);
+        if (low.contains("thunder")) return 95;
+        if (low.contains("rain") || low.contains("shower")) return 61;
+        if (low.contains("partly")) return 2;
+        if (low.contains("cloud") || low.contains("fog")) return 3;
+        if (low.contains("clear")) return 0;
+        return 2;
+    }
+
+    private static int weatherIconRes(int code, int hour) {
+        boolean night = (hour >= 19 || hour < 6);
+        if (code == 0) return night ? R.drawable.ic_wx_moon : R.drawable.ic_wx_sun;
+        if (code <= 2) return R.drawable.ic_wx_partly;
+        if (code <= 48) return R.drawable.ic_wx_cloud;
+        if (code <= 82) return R.drawable.ic_wx_rain;
+        return R.drawable.ic_wx_storm;
+    }
+
+    private static String readSmallFile(File f) {
+        if (f == null || !f.exists() || f.length() > 64 * 1024) return null;
+        try (FileInputStream in = new FileInputStream(f)) {
+            byte[] buf = new byte[(int) f.length()];
+            int off = 0, n;
+            while (off < buf.length && (n = in.read(buf, off, buf.length - off)) > 0) off += n;
+            return new String(buf, 0, off, StandardCharsets.UTF_8);
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    // =====================================================================================
+    // Apps
+    // =====================================================================================
+
+    private void loadAppsAsync() {
+        new Thread(() -> {
+            PackageManager pm = getPackageManager();
+            String selfPkg = getPackageName();
+            Set<String> hidden = getStringSet(KEY_HIDDEN);
+            List<String> pinned = getOrderedList(KEY_PINNED);
+
+            List<AppMeta> tvMeta = new ArrayList<>();
+            List<AppMeta> mobMeta = new ArrayList<>();
+            Set<String> seen = new HashSet<>();
+
+            Intent tvIntent = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LEANBACK_LAUNCHER);
+            for (ResolveInfo ri : pm.queryIntentActivities(tvIntent, 0)) {
+                ActivityInfo ai = ri.activityInfo;
+                if (ai == null || selfPkg.equals(ai.packageName) || !seen.add(ai.packageName)) continue;
+                tvMeta.add(new AppMeta(ai.packageName, ai.name, safeLabel(ri, pm), true));
+            }
+            Intent mobIntent = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
+            for (ResolveInfo ri : pm.queryIntentActivities(mobIntent, 0)) {
+                ActivityInfo ai = ri.activityInfo;
+                if (ai == null || selfPkg.equals(ai.packageName) || !seen.add(ai.packageName)) continue;
+                mobMeta.add(new AppMeta(ai.packageName, ai.name, safeLabel(ri, pm), false));
+            }
+            sortApps(tvMeta, pinned);
+            sortApps(mobMeta, pinned);
+
+            final List<AppMeta> all = new ArrayList<>(tvMeta);
+            all.addAll(mobMeta);
+
+            // Exact 1:1 crisp screen-pixel dimensions in dithered RGB_565 (65% less RAM than 400x225 ARGB_8888,
+            // while still loading XXXHIGH 640 dpi source artwork for razor sharpness).
+            int tvW = 336, tvH = 189;
+            int mW = 270, mH = 152;
+            final List<LoadedCard> tvCards = new ArrayList<>();
+            for (AppMeta m : tvMeta) {
+                if (hidden.contains(m.pkg) || AUTO_EXCLUDED_ROWS.contains(m.pkg)) continue;
+                tvCards.add(new LoadedCard(m, renderBanner(pm, m, tvW, tvH)));
+            }
+            final List<LoadedCard> mobCards = new ArrayList<>();
+            for (AppMeta m : mobMeta) {
+                if (hidden.contains(m.pkg) || AUTO_EXCLUDED_ROWS.contains(m.pkg)) continue;
+                mobCards.add(new LoadedCard(m, renderIconTile(pm, m, mW, mH)));
+            }
+            handler.post(() -> {
+                allAppsMeta.clear();
+                allAppsMeta.addAll(all);
+                populateAppRows(tvCards, mobCards);
+            });
+        }, "lite-apps").start();
+    }
+
+    private void sortApps(List<AppMeta> list, List<String> pinned) {
+        Collections.sort(list, (a, b) -> {
+            int pa = pinned.indexOf(a.pkg), pb = pinned.indexOf(b.pkg);
+            if (pa >= 0 && pb >= 0) return Integer.compare(pa, pb);
+            if (pa >= 0) return -1;
+            if (pb >= 0) return 1;
+            int da = DEFAULT_ORDER.indexOf(a.pkg), db = DEFAULT_ORDER.indexOf(b.pkg);
+            if (da >= 0 && db >= 0) return Integer.compare(da, db);
+            if (da >= 0) return -1;
+            if (db >= 0) return 1;
+            return a.label.compareToIgnoreCase(b.label);
+        });
+    }
+
+    private void populateAppRows(List<LoadedCard> tvCards, List<LoadedCard> mobCards) {
+        View prevFocus = getCurrentFocus();
+        int prevRow = rowIndexOf(prevFocus);
+
+        rows[ROW_TV].removeAllViews();
+        rows[ROW_MOBILE].removeAllViews();
+        for (Bitmap old : cardBitmaps) if (old != null && !old.isRecycled()) old.recycle();
+        cardBitmaps.clear();
+
+        for (LoadedCard lc : tvCards) {
+            if (lc.bmp != null) cardBitmaps.add(lc.bmp);
+            rows[ROW_TV].addView(makeAppCell(lc, ROW_TV, 224, 126));
+        }
+        for (LoadedCard lc : mobCards) {
+            if (lc.bmp != null) cardBitmaps.add(lc.bmp);
+            rows[ROW_MOBILE].addView(makeAppCell(lc, ROW_MOBILE, 180, 102));
+        }
+        sections[ROW_TV].setVisibility(tvCards.isEmpty() ? View.GONE : View.VISIBLE);
+        sections[ROW_MOBILE].setVisibility(mobCards.isEmpty() ? View.GONE : View.VISIBLE);
+
+        rowTargetX[ROW_TV] = rowTargetX[ROW_MOBILE] = 0;
+        rows[ROW_TV].setTranslationX(0);
+        rows[ROW_MOBILE].setTranslationX(0);
+
+        if (initialFocusDone && (prevRow == ROW_QUICK || prevRow == ROW_SETTINGS)) return; // focus untouched
+        initialFocusDone = true;
+        int r = (prevRow == ROW_MOBILE && rowUsable(ROW_MOBILE)) ? ROW_MOBILE : ROW_TV;
+        if (!rowUsable(r)) { focusDefault(); return; }
+        int idx = Math.min(lastIndex[r], rows[r].getChildCount() - 1);
+        rows[r].getChildAt(idx).requestFocus();
+    }
+
+    /** Loads the highest-resolution drawable (XXXHIGH / 640 dpi) instead of TV's low 240 dpi hdpi bucket. */
+    private Drawable loadHiResDrawable(PackageManager pm, ActivityInfo ai, int resId) {
+        if (resId == 0) return null;
+        try {
+            Resources res = pm.getResourcesForApplication(ai.applicationInfo);
+            Drawable d = res.getDrawableForDensity(resId, DisplayMetrics.DENSITY_XXXHIGH, null);
+            if (d != null) return d;
+        } catch (Throwable ignored) { }
+        return null;
+    }
+
+    private Drawable loadHiResIcon(PackageManager pm, AppMeta meta) {
+        try {
+            ActivityInfo ai = pm.getActivityInfo(new ComponentName(meta.pkg, meta.activity), 0);
+            Drawable d = loadHiResDrawable(pm, ai, ai.icon != 0 ? ai.icon : ai.applicationInfo.icon);
+            if (d != null) return d;
+            return ai.loadIcon(pm);
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    /** Crisp 32-bit ARGB_8888 banner loaded at max density with bilinear filtering. */
+    private Bitmap renderBanner(PackageManager pm, AppMeta meta, int w, int h) {
+        Drawable d = null;
+        try {
+            ActivityInfo ai = pm.getActivityInfo(new ComponentName(meta.pkg, meta.activity), 0);
+            int banId = ai.banner != 0 ? ai.banner : ai.applicationInfo.banner;
+            d = loadHiResDrawable(pm, ai, banId);
+            if (d == null) d = ai.loadBanner(pm);
+            if (d == null) d = pm.getApplicationBanner(ai.applicationInfo);
+            if (d == null) return renderIconTile(pm, meta, w, h);
+        } catch (Exception ignored) { }
+        if (d == null) return null;
+        if (d.getIntrinsicWidth() > 0 && d.getIntrinsicHeight() > 0
+                && d.getIntrinsicWidth() < d.getIntrinsicHeight() * 1.25f) {
+            return renderIconTile(pm, meta, w, h);
+        }
+        try {
+            Bitmap bmp = Bitmap.createBitmap(w, h, Bitmap.Config.RGB_565);
+            Canvas c = new Canvas(bmp);
+            c.drawColor(Color.parseColor("#11151E"));
+            drawDrawableCrisp(c, d, 0, 0, w, h);
+            // Subtle Apple TV top specular glass gloss
+            Paint gloss = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.DITHER_FLAG);
+            gloss.setShader(new LinearGradient(0, 0, 0, h * 0.42f,
+                    Color.argb(30, 255, 255, 255), Color.argb(0, 255, 255, 255), Shader.TileMode.CLAMP));
+            c.drawRect(0, 0, w, h * 0.42f, gloss);
+            return bmp;
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    private static void drawDrawableCrisp(Canvas c, Drawable d, int l, int t, int r, int b) {
+        if (d instanceof BitmapDrawable) {
+            Bitmap src = ((BitmapDrawable) d).getBitmap();
+            if (src != null && !src.isRecycled()) {
+                Paint bp = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG | Paint.DITHER_FLAG);
+                c.drawBitmap(src, null, new Rect(l, t, r, b), bp);
+                return;
+            }
+        }
+        d.setFilterBitmap(true);
+        d.setBounds(l, t, r, b);
+        d.draw(c);
+    }
+
+    /**
+     * Crisp 32-bit Apple TV horizontal banner for mobile & icon-only apps:
+     * vibrant banding-free gradient + squircle icon badge on left + crisp title on right.
+     * Replaces ugly low-res built-in OEM icons (File Manager / Settings) with sharp vectors.
+     */
+    private Bitmap renderIconTile(PackageManager pm, AppMeta meta, int w, int h) {
+        try {
+            int customVector = 0;
+            int customLight = 0, customDark = 0;
+            if ("com.cultraview.filemanager".equals(meta.pkg)) {
+                customVector = R.drawable.ic_folder;
+                customLight = Color.parseColor("#2B8CFF");
+                customDark = Color.parseColor("#0D3B8C");
+            } else if ("com.cultraview.setting".equals(meta.pkg)) {
+                customVector = R.drawable.ic_settings;
+                customLight = Color.parseColor("#54688A");
+                customDark = Color.parseColor("#1D2638");
+            } else if ("com.android.settings".equals(meta.pkg)) {
+                customVector = R.drawable.ic_settings;
+                customLight = Color.parseColor("#3878C9");
+                customDark = Color.parseColor("#142C54");
+            }
+
+            Drawable icon = customVector == 0 ? loadHiResIcon(pm, meta) : null;
+            int iconSz = Math.round(h * 0.50f);
+            int light, dark;
+            Bitmap iconBmp = null;
+
+            if (customVector != 0) {
+                light = customLight;
+                dark = customDark;
+            } else {
+                if (icon == null) return null;
+                iconBmp = Bitmap.createBitmap(iconSz, iconSz, Bitmap.Config.ARGB_8888);
+                Canvas ic = new Canvas(iconBmp);
+                if (Build.VERSION.SDK_INT >= 26 && icon instanceof AdaptiveIconDrawable) {
+                    // Fill squircle cleanly edge-to-edge without outer transparent margin
+                    int bleed = Math.round(iconSz * 0.12f);
+                    icon.setBounds(-bleed, -bleed, iconSz + bleed, iconSz + bleed);
+                    icon.draw(ic);
+                } else {
+                    drawDrawableCrisp(ic, icon, 0, 0, iconSz, iconSz);
+                }
+
+                int base = vibrantColor(iconBmp);
+                float[] hsv = new float[3];
+                Color.colorToHSV(base, hsv);
+                float hue = hsv[1] < 0.12f ? 215f : hsv[0];
+                float sat = hsv[1] < 0.12f ? 0.55f : Math.max(0.55f, Math.min(0.88f, hsv[1] * 1.1f));
+                light = Color.HSVToColor(new float[]{hue, Math.max(0.42f, sat * 0.85f), 0.72f});
+                dark = Color.HSVToColor(new float[]{(hue + 24f) % 360f, Math.min(1f, sat + 0.08f), 0.24f});
+            }
+
+            Bitmap out = Bitmap.createBitmap(w, h, Bitmap.Config.RGB_565);
+            Canvas c = new Canvas(out);
+            Paint p = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.DITHER_FLAG);
+
+            // 1. Silky 32-bit diagonal jewel gradient (zero banding)
+            p.setShader(new LinearGradient(0, 0, w, h, light, dark, Shader.TileMode.CLAMP));
+            c.drawRect(0, 0, w, h, p);
+
+            // 2. Soft luminous aura behind the left icon badge
+            float badgeCx = w * 0.23f;
+            float badgeCy = h * 0.50f;
+            p.setShader(new RadialGradient(badgeCx, badgeCy, h * 0.65f,
+                    Color.argb(80, 255, 255, 255), Color.argb(0, 255, 255, 255), Shader.TileMode.CLAMP));
+            c.drawRect(0, 0, w, h, p);
+
+            // 3. Top Apple TV glass sheen
+            p.setShader(new LinearGradient(0, 0, 0, h * 0.44f,
+                    Color.argb(48, 255, 255, 255), Color.argb(0, 255, 255, 255), Shader.TileMode.CLAMP));
+            c.drawRect(0, 0, w, h * 0.44f, p);
+            p.setShader(null);
+
+            // 4. Crisp Apple Squircle Icon Badge on the left
+            float half = iconSz * 0.5f;
+            float rad = iconSz * 0.24f;
+            RectF badgeRect = new RectF(badgeCx - half, badgeCy - half, badgeCx + half, badgeCy + half);
+
+            // Soft drop shadow behind squircle
+            Paint sh = new Paint(Paint.ANTI_ALIAS_FLAG);
+            sh.setColor(Color.argb(95, 0, 0, 0));
+            RectF shRect = new RectF(badgeRect.left, badgeRect.top + 5f, badgeRect.right, badgeRect.bottom + 5f);
+            c.drawRoundRect(shRect, rad, rad, sh);
+
+            if (customVector != 0) {
+                // Sleek frosted glass squircle + crisp vector emblem
+                Paint glass = new Paint(Paint.ANTI_ALIAS_FLAG);
+                glass.setColor(Color.argb(56, 255, 255, 255));
+                c.drawRoundRect(badgeRect, rad, rad, glass);
+                Drawable vd = getDrawable(customVector);
+                if (vd != null) {
+                    int pad = Math.round(iconSz * 0.20f);
+                    vd.setBounds(Math.round(badgeRect.left) + pad, Math.round(badgeRect.top) + pad,
+                            Math.round(badgeRect.right) - pad, Math.round(badgeRect.bottom) - pad);
+                    vd.draw(c);
+                }
+            } else {
+                // Clip icon cleanly inside the rounded Apple squircle
+                c.save();
+                Path clip = new Path();
+                clip.addRoundRect(badgeRect, rad, rad, Path.Direction.CW);
+                c.clipPath(clip);
+                Paint bg = new Paint(Paint.ANTI_ALIAS_FLAG);
+                bg.setColor(Color.argb(40, 255, 255, 255));
+                c.drawRect(badgeRect, bg);
+                Paint bp = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
+                c.drawBitmap(iconBmp, null, badgeRect, bp);
+                c.restore();
+                iconBmp.recycle();
+            }
+
+            // Crisp hairline glass border around squircle
+            Paint rim = new Paint(Paint.ANTI_ALIAS_FLAG);
+            rim.setStyle(Paint.Style.STROKE);
+            rim.setStrokeWidth(2f);
+            rim.setColor(Color.argb(95, 255, 255, 255));
+            c.drawRoundRect(badgeRect, rad, rad, rim);
+
+            // 5. Crisp Apple-style app title on the right (up to 2 balanced lines)
+            float textLeft = badgeRect.right + w * 0.055f;
+            float textMaxW = w - textLeft - w * 0.06f;
+            TextPaint tp = new TextPaint(Paint.ANTI_ALIAS_FLAG | Paint.SUBPIXEL_TEXT_FLAG);
+            tp.setColor(Color.WHITE);
+            tp.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+            tp.setTextSize(h * 0.148f);
+            tp.setShadowLayer(6f, 0f, 2f, Color.argb(120, 0, 0, 0));
+
+            String label = meta.label != null ? meta.label.trim() : "";
+            String line1 = label, line2 = null;
+            if (tp.measureText(label) > textMaxW && label.contains(" ")) {
+                int split = label.indexOf(' ');
+                int best = split;
+                float bestDiff = Float.MAX_VALUE;
+                while (split > 0) {
+                    float w1 = tp.measureText(label.substring(0, split));
+                    float w2 = tp.measureText(label.substring(split + 1));
+                    float diff = Math.abs(w1 - w2);
+                    if (diff < bestDiff) { bestDiff = diff; best = split; }
+                    split = label.indexOf(' ', split + 1);
+                }
+                line1 = TextUtils.ellipsize(label.substring(0, best), tp, textMaxW, TextUtils.TruncateAt.END).toString();
+                line2 = TextUtils.ellipsize(label.substring(best + 1), tp, textMaxW, TextUtils.TruncateAt.END).toString();
+            } else {
+                line1 = TextUtils.ellipsize(label, tp, textMaxW, TextUtils.TruncateAt.END).toString();
+            }
+
+            Paint.FontMetrics fm = tp.getFontMetrics();
+            float lineH = fm.descent - fm.ascent;
+            if (line2 == null) {
+                float y = badgeCy - (fm.ascent + fm.descent) * 0.5f;
+                c.drawText(line1, textLeft, y, tp);
+            } else {
+                float gap = h * 0.025f;
+                float totalH = lineH * 2f + gap;
+                float y1 = badgeCy - totalH * 0.5f - fm.ascent;
+                c.drawText(line1, textLeft, y1, tp);
+                c.drawText(line2, textLeft, y1 + lineH + gap, tp);
+            }
+            return out;
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    private static int vibrantColor(Bitmap b) {
+        Bitmap s = Bitmap.createScaledBitmap(b, 16, 16, true);
+        float[] hsv = new float[3];
+        double r = 0, g = 0, bl = 0, wsum = 0;
+        double ar = 0, ag = 0, ab = 0;
+        int an = 0;
+        for (int y = 0; y < 16; y++) {
+            for (int x = 0; x < 16; x++) {
+                int px = s.getPixel(x, y);
+                if (Color.alpha(px) < 170) continue;
+                ar += Color.red(px); ag += Color.green(px); ab += Color.blue(px); an++;
+                Color.colorToHSV(px, hsv);
+                if (hsv[1] < 0.2f || hsv[2] < 0.18f) continue;
+                double wgt = hsv[1] * hsv[2];
+                r += Color.red(px) * wgt; g += Color.green(px) * wgt; bl += Color.blue(px) * wgt;
+                wsum += wgt;
+            }
+        }
+        if (s != b) s.recycle();
+        if (wsum > 0.5) return Color.rgb((int) (r / wsum), (int) (g / wsum), (int) (bl / wsum));
+        if (an > 0) return Color.rgb((int) (ar / an), (int) (ag / an), (int) (ab / an));
+        return Color.parseColor("#3A4A66");
+    }
+
+    private void releaseCards() {
+        if (cardBitmaps.isEmpty()) return;
+        rows[ROW_TV].removeAllViews();
+        rows[ROW_MOBILE].removeAllViews();
+        for (Bitmap b : cardBitmaps) if (b != null && !b.isRecycled()) b.recycle();
+        cardBitmaps.clear();
+        cardsReleased = true;
+    }
+
+    private void launchApp(AppMeta app) {
+        try {
+            Intent i = new Intent(Intent.ACTION_MAIN);
+            i.addCategory(app.isLeanback ? Intent.CATEGORY_LEANBACK_LAUNCHER : Intent.CATEGORY_LAUNCHER);
+            i.setComponent(new ComponentName(app.pkg, app.activity));
+            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED);
+            startActivity(i);
+        } catch (Exception e) {
+            try {
+                Intent fb = getPackageManager().getLaunchIntentForPackage(app.pkg);
+                if (fb != null) startActivity(fb);
+            } catch (Exception ignored) {
+                toast("Couldn't open " + app.label);
+            }
+        }
+    }
+
+    // =====================================================================================
+    // Dialogs
+    // =====================================================================================
+
+    private AlertDialog.Builder dialog() {
+        return new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert);
+    }
+
+    private void showAppOptionsDialog(final AppMeta app) {
+        String[] items = {"Open", "Move to front", "App info / Force stop", "Hide from Home"};
+        dialog().setTitle(app.label)
+                .setItems(items, (d, which) -> {
+                    switch (which) {
+                        case 0: launchApp(app); break;
+                        case 1:
+                            List<String> pinned = getOrderedList(KEY_PINNED);
+                            pinned.remove(app.pkg);
+                            pinned.add(0, app.pkg);
+                            saveOrderedList(KEY_PINNED, pinned);
+                            lastIndex[ROW_TV] = lastIndex[ROW_MOBILE] = 0;
+                            loadAppsAsync();
+                            break;
+                        case 2:
+                            try {
+                                startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                        Uri.parse("package:" + app.pkg)));
+                            } catch (Exception ignored) { }
+                            break;
+                        case 3:
+                            Set<String> hidden = getStringSet(KEY_HIDDEN);
+                            hidden.add(app.pkg);
+                            prefs.edit().putStringSet(KEY_HIDDEN, hidden).apply();
+                            loadAppsAsync();
+                            toast("Hidden " + app.label);
+                            break;
+                    }
+                })
+                .setOnDismissListener(d -> hideSystemBars())
+                .show();
+    }
+
+    private void showAllAppsDialog() {
+        if (allAppsMeta.isEmpty()) return;
+        final String[] names = new String[allAppsMeta.size()];
+        for (int i = 0; i < names.length; i++) names[i] = allAppsMeta.get(i).label;
+        dialog().setTitle("All apps (" + names.length + ")")
+                .setItems(names, (d, which) -> launchApp(allAppsMeta.get(which)))
+                .setOnDismissListener(d -> hideSystemBars())
+                .show();
+    }
+
+    private void showLauncherOptions() {
+        int autoMin = prefs.getInt(KEY_WP_AUTO_MIN, 30);
+        String autoLabel = autoMin <= 0 ? "Off"
+                : (autoMin < 60 ? ("Every " + autoMin + " min")
+                : (autoMin == 60 ? "Every 1 hour" : "Daily"));
+        String[] items = {
+                "Next HD wallpaper now",
+                "Auto-change wallpaper (" + autoLabel + ")",
+                "Restore built-in wallpaper",
+                "Boost / clean RAM now",
+                "Change greeting name (" + prefs.getString(KEY_USER_NAME, "Bajee") + ")",
+                "Refresh weather",
+                "Unhide all hidden apps",
+                "Default home app settings"
+        };
+        dialog().setTitle("Home Options")
+                .setItems(items, (d, which) -> {
+                    switch (which) {
+                        case 0: nextWallpaper(); break;
+                        case 1: showWallpaperIntervalDialog(); break;
+                        case 2:
+                            new File(getFilesDir(), NetService.FILE_WALLPAPER).delete();
+                            loadWallpaperAsync(true);
+                            break;
+                        case 3: cleanRam(); break;
+                        case 4: showNameDialog(); break;
+                        case 5:
+                            lastWeatherReq = System.currentTimeMillis();
+                            requestNet(NetService.WHAT_WEATHER, null);
+                            toast("Updating weather\u2026");
+                            break;
+                        case 6:
+                            prefs.edit().remove(KEY_HIDDEN).apply();
+                            loadAppsAsync();
+                            break;
+                        case 7: openSettingsAction(Settings.ACTION_HOME_SETTINGS); break;
+                    }
+                })
+                .setOnDismissListener(d -> hideSystemBars())
+                .show();
+    }
+
+    private void showWallpaperIntervalDialog() {
+        final String[] labels = {"Every 15 minutes", "Every 30 minutes", "Every 1 hour", "Daily", "Off (manual only)"};
+        final int[] vals = {15, 30, 60, 1440, 0};
+        dialog().setTitle("Auto-Change Wallpaper")
+                .setItems(labels, (d, which) -> {
+                    prefs.edit()
+                            .putInt(KEY_WP_AUTO_MIN, vals[which])
+                            .putLong(KEY_WP_LAST_SWAP, System.currentTimeMillis())
+                            .apply();
+                    toast("Auto-wallpaper: " + labels[which]);
+                })
+                .setOnDismissListener(d -> hideSystemBars())
+                .show();
+    }
+
+    private void showNameDialog() {
+        final EditText input = new EditText(this);
+        input.setInputType(InputType.TYPE_CLASS_TEXT);
+        input.setText(prefs.getString(KEY_USER_NAME, "Bajee"));
+        input.setSelection(input.getText().length());
+        dialog().setTitle("Greeting name")
+                .setView(input)
+                .setPositiveButton("Save", (d, w) -> {
+                    String n = input.getText().toString().trim();
+                    if (!n.isEmpty()) {
+                        prefs.edit().putString(KEY_USER_NAME, n).apply();
+                        lastClockText = "";
+                        updateClockAndGreeting();
+                    }
+                })
+                .setNegativeButton("Cancel", null)
+                .setOnDismissListener(d -> hideSystemBars())
+                .show();
+    }
+
+    // =====================================================================================
+    // Misc
+    // =====================================================================================
+
+    private void cleanRam() {
+        final List<AppMeta> snapshot = new ArrayList<>(allAppsMeta);
+        new Thread(() -> {
+            try {
+                ActivityManager am = (ActivityManager) getSystemService(Context.ACTIVITY_SERVICE);
+                if (am != null) {
+                    String self = getPackageName();
+                    for (AppMeta e : snapshot) {
+                        if (!self.equals(e.pkg)) {
+                            try { am.killBackgroundProcesses(e.pkg); } catch (Exception ignored) { }
+                        }
+                    }
+                    String[] extras = {
+                            "com.android.vending",
+                            "com.android.settings",
+                            "com.cultraview.setting",
+                            "com.android.permissioncontroller",
+                            "com.google.android.gms",
+                            "com.google.android.gsf",
+                            "com.eshare.receiver.tv",
+                            "com.android.providers.tv"
+                    };
+                    for (String ep : extras) {
+                        try { am.killBackgroundProcesses(ep); } catch (Exception ignored) { }
+                    }
+                }
+            } catch (Exception ignored) { }
+            handler.postDelayed(() -> {
+                if (statsView != null) {
+                    statsView.refreshStats();
+                    toast("RAM boosted \u2022 " + statsView.getRamFreeMb() + " MB free");
+                }
+            }, 450L);
+        }, "lite-clean").start();
+    }
+
+    /** Opens the TV's sleek native floating Bluetooth panel (matching Wi-Fi), falling back if absent. */
+    private void openBluetoothSettings() {
+        try {
+            Intent tvBt = new Intent("android.settings.Bluetooth_SETTINGS")
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(tvBt);
+        } catch (Exception e) {
+            openSettingsAction(Settings.ACTION_BLUETOOTH_SETTINGS);
+        }
+    }
+
+    private void openSettingsAction(String action) {
+        try {
+            startActivity(new Intent(action).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+        } catch (Exception e) {
+            try {
+                startActivity(new Intent(Settings.ACTION_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+            } catch (Exception ignored) { }
+        }
+    }
+
+    private String lastClockText = "";
+
+    private void updateClockAndGreeting() {
+        Calendar cal = Calendar.getInstance();
+        Date now = cal.getTime();
+        String clock = new SimpleDateFormat("HH:mm", Locale.getDefault()).format(now);
+        String key = clock + "|" + weatherCode + "|" + weatherText;
+        if (key.equals(lastClockText)) return;
+        lastClockText = key;
+
+        int hr = cal.get(Calendar.HOUR_OF_DAY);
+        String part = hr < 12 ? "Good morning" : (hr < 17 ? "Good afternoon" : "Good evening");
+        greetingView.setText(part + ", " + prefs.getString(KEY_USER_NAME, "Bajee"));
+        clockView.setText(clock);
+
+        String date = new SimpleDateFormat("EEEE, d MMMM", Locale.getDefault()).format(now);
+        dateView.setText(date);
+
+        String city = prefs.getString(KEY_CITY, "Kutus");
+        if (weatherText.isEmpty()) {
+            weatherIconView.setVisibility(View.GONE);
+            weatherView.setText(city);
+        } else {
+            weatherIconView.setVisibility(View.VISIBLE);
+            weatherIconView.setImageResource(weatherIconRes(weatherCode >= 0 ? weatherCode : 2, hr));
+            weatherView.setText(weatherText + "  \u00B7  " + city);
+        }
+    }
+
+    private static String safeLabel(ResolveInfo ri, PackageManager pm) {
+        try {
+            CharSequence cs = ri.loadLabel(pm);
+            if (cs != null && cs.length() > 0) return cs.toString();
+        } catch (Exception ignored) { }
+        return ri.activityInfo != null ? ri.activityInfo.packageName : "App";
+    }
+
+    private Set<String> getStringSet(String key) {
+        Set<String> s = prefs.getStringSet(key, null);
+        return s != null ? new HashSet<>(s) : new HashSet<>();
+    }
+
+    private List<String> getOrderedList(String key) {
+        String raw = prefs.getString(key, "");
+        List<String> out = new ArrayList<>();
+        if (raw != null) for (String s : raw.split(",")) if (!s.trim().isEmpty()) out.add(s.trim());
+        return out;
+    }
+
+    private void saveOrderedList(String key, List<String> list) {
+        prefs.edit().putString(key, TextUtils.join(",", list)).apply();
+    }
+
+    private void toast(String msg) {
+        Toast.makeText(this, msg, Toast.LENGTH_SHORT).show();
+    }
+
+    private void softShadow(TextView tv) {
+        tv.setShadowLayer(dp(6), 0, dp(1), Color.parseColor("#A6000000"));
+    }
+
+    private void strongShadow(TextView tv) {
+        tv.setShadowLayer(dp(10), 0, dp(2), Color.parseColor("#D9000000"));
+    }
+
+    private GradientDrawable roundRect(int fill, int radiusDp, int strokeDp, int strokeColor) {
+        GradientDrawable d = new GradientDrawable();
+        d.setColor(fill);
+        d.setCornerRadius(dp(radiusDp));
+        if (strokeDp > 0) d.setStroke(dp(strokeDp), strokeColor);
+        return d;
+    }
+
+    private GradientDrawable pill(int fill, int strokeDp, int strokeColor) {
+        GradientDrawable d = new GradientDrawable();
+        d.setShape(GradientDrawable.OVAL);
+        d.setColor(fill);
+        if (strokeDp > 0) d.setStroke(dp(strokeDp), strokeColor);
+        return d;
+    }
+
+    private static FrameLayout.LayoutParams matchParent() {
+        return new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
+    }
+
+    private static LinearLayout.LayoutParams wrap() {
+        return new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+    }
+
+    private int dp(int v) {
+        return Math.round(v * density);
+    }
+
+    private void hideSystemBars() {
+        Window w = getWindow();
+        if (w == null) return;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            WindowInsetsController c = w.getInsetsController();
+            if (c != null) {
+                c.hide(WindowInsets.Type.statusBars() | WindowInsets.Type.navigationBars());
+                c.setSystemBarsBehavior(WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+            }
+        } else {
+            hideSystemBarsLegacy(w);
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    private void hideSystemBarsLegacy(Window w) {
+        w.getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                | View.SYSTEM_UI_FLAG_FULLSCREEN
+                | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                | View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION);
+    }
+}

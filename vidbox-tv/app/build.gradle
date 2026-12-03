@@ -1,0 +1,34 @@
+plugins {
+    id 'com.android.application'
+}
+
+android {
+    namespace 'com.vidbox.tv'
+    compileSdk 36
+
+    defaultConfig {
+        applicationId "com.vidbox.tv"
+        minSdk 21
+        targetSdk 36
+        versionCode 5
+        versionName "1.4"
+
+        // >>> CHANGE THE SITE HERE <<<
+        buildConfigField "String", "SITE_URL", '"https://vidbox.cc/home"'
+        buildConfigField "String", "MIRROR_URLS", '"https://vidbox.cc/home,https://vidbox.watch/home,https://vidbox.pics/home,https://vidbox.best/home,https://vidbox.im/home"'
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+        }
+    }
+
+    buildFeatures {
+        buildConfig true
+    }
+}
+
+// Zero external dependencies on purpose: smallest APK, no AndroidX.
+dependencies {
+}
