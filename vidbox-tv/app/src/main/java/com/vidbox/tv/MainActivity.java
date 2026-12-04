@@ -1083,36 +1083,77 @@ public class MainActivity extends Activity {
     private WebResourceResponse fetchAndInjectIframe(WebResourceRequest req) {
         HttpURLConnection conn = null;
         try {
-            String urlStr = req.getUrl().toString();
-            URL url = new URL(urlStr);
-            conn = (HttpURLConnection) url.openConnection();
-            conn.setInstanceFollowRedirects(false);
-            conn.setConnectTimeout(4500);
-            conn.setReadTimeout(6500);
-            conn.setRequestMethod("GET");
-
+            String initialUrl = req.getUrl().toString();
+            String currentUrl = initialUrl;
             Map<String, String> reqHeaders = req.getRequestHeaders();
             String ua = headerIgnoreCase(reqHeaders, "User-Agent");
-            conn.setRequestProperty("User-Agent", ua != null ? ua : desktopUserAgent);
             String accept = headerIgnoreCase(reqHeaders, "Accept");
-            conn.setRequestProperty("Accept", accept != null ? accept : "text/html,application/xhtml+xml,*/*;q=0.8");
             String lang = headerIgnoreCase(reqHeaders, "Accept-Language");
-            if (lang != null) conn.setRequestProperty("Accept-Language", lang);
             String referer = headerIgnoreCase(reqHeaders, "Referer");
-            if (referer != null) conn.setRequestProperty("Referer", referer);
             String origin = headerIgnoreCase(reqHeaders, "Origin");
-            if (origin != null) conn.setRequestProperty("Origin", origin);
-            conn.setRequestProperty("Sec-Fetch-Dest", "iframe");
-            conn.setRequestProperty("Sec-Fetch-Mode", "navigate");
-            conn.setRequestProperty("Sec-Fetch-Site", "cross-site");
-            conn.setRequestProperty("Accept-Encoding", "gzip");
 
-            String cookies = CookieManager.getInstance().getCookie(urlStr);
-            if (cookies != null && !cookies.isEmpty()) {
-                conn.setRequestProperty("Cookie", cookies);
+            int code = -1;
+            for (int hop = 0; hop < 4; hop++) {
+                if (conn != null) conn.disconnect();
+                URL url = new URL(currentUrl);
+                conn = (HttpURLConnection) url.openConnection();
+                conn.setInstanceFollowRedirects(false);
+                conn.setConnectTimeout(4500);
+                conn.setReadTimeout(6500);
+                conn.setRequestMethod("GET");
+
+                conn.setRequestProperty("User-Agent", ua != null ? ua : desktopUserAgent);
+                conn.setRequestProperty("Accept", accept != null ? accept : "text/html,application/xhtml+xml,*/*;q=0.8");
+                if (lang != null) conn.setRequestProperty("Accept-Language", lang);
+                if (referer != null) conn.setRequestProperty("Referer", referer);
+                if (origin != null) conn.setRequestProperty("Origin", origin);
+                conn.setRequestProperty("Sec-Fetch-Dest", "iframe");
+                conn.setRequestProperty("Sec-Fetch-Mode", "navigate");
+                conn.setRequestProperty("Sec-Fetch-Site", "cross-site");
+                conn.setRequestProperty("Accept-Encoding", "gzip");
+
+                String cookies = CookieManager.getInstance().getCookie(currentUrl);
+                if (cookies != null && !cookies.isEmpty()) {
+                    conn.setRequestProperty("Cookie", cookies);
+                }
+
+                code = conn.getResponseCode();
+                Map<String, List<String>> hopHeaders = conn.getHeaderFields();
+                if (hopHeaders != null) {
+                    for (Map.Entry<String, List<String>> e : hopHeaders.entrySet()) {
+                        if ("Set-Cookie".equalsIgnoreCase(e.getKey()) && e.getValue() != null) {
+                            for (String c : e.getValue()) {
+                                CookieManager.getInstance().setCookie(currentUrl, c);
+                            }
+                        }
+                    }
+                }
+
+                if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
+                    String loc = conn.getHeaderField("Location");
+                    if (loc == null || loc.isEmpty()) return null;
+                    URL nextUrl = new URL(url, loc);
+                    String nextPath = nextUrl.getPath();
+                    // Embed server redirecting to bare root homepage (e.g. ythd.org/embed/123 -> ythd.org/)
+                    // means this title is missing on this server; trigger automatic fallback to next server!
+                    if (nextPath == null || nextPath.isEmpty() || "/".equals(nextPath)) {
+                        android.util.Log.w("VidboxTV", "Dead embed redirect to root: " + initialUrl + " -> " + nextUrl);
+                        notifyDeadServer(initialUrl);
+                        return emptyResponse();
+                    }
+                    referer = currentUrl;
+                    currentUrl = nextUrl.toString();
+                    continue;
+                }
+                break;
             }
 
-            if (conn.getResponseCode() != 200) return null;
+            if (code == 404 || code == 410 || code >= 500) {
+                android.util.Log.w("VidboxTV", "Dead embed HTTP " + code + ": " + initialUrl);
+                notifyDeadServer(initialUrl);
+                return null;
+            }
+            if (code != 200) return null;
 
             String contentType = conn.getContentType();
             if (contentType == null || !contentType.toLowerCase(Locale.US).contains("text/html")) {
@@ -1120,15 +1161,6 @@ public class MainActivity extends Activity {
             }
 
             Map<String, List<String>> rawHeaders = conn.getHeaderFields();
-            if (rawHeaders != null) {
-                for (Map.Entry<String, List<String>> e : rawHeaders.entrySet()) {
-                    if ("Set-Cookie".equalsIgnoreCase(e.getKey()) && e.getValue() != null) {
-                        for (String c : e.getValue()) {
-                            CookieManager.getInstance().setCookie(urlStr, c);
-                        }
-                    }
-                }
-            }
 
             String encoding = conn.getContentEncoding();
             InputStream in = conn.getInputStream();
@@ -1157,7 +1189,7 @@ public class MainActivity extends Activity {
                     || html.contains("<title>Just a moment")) {
                 return null;
             }
-            android.util.Log.i("VidboxTV", "Injected VidBoost+ES2024 into iframe: " + urlStr);
+            android.util.Log.i("VidboxTV", "Injected VidBoost+ES2024 into iframe: " + currentUrl);
 
             String snippet = "<script>window.__vidboostCfg=" + buildVidBoostConfigJson() + ";\n"
                     + vidBoostJs.replace("</script", "<\\/script") + "\n</script>";
@@ -1207,6 +1239,16 @@ public class MainActivity extends Activity {
         } finally {
             if (conn != null) conn.disconnect();
         }
+    }
+
+    private void notifyDeadServer(final String deadUrl) {
+        if (deadUrl == null) return;
+        final String safe = deadUrl.replace("\\", "\\\\").replace("'", "\\'");
+        handler.post(() -> {
+            if (webView != null && !isShowingPreloadedUi()) {
+                webView.evaluateJavascript("window.__tv && window.__tv.onServerDead('" + safe + "');", null);
+            }
+        });
     }
 
     private static byte[] readLimited(InputStream in, int maxBytes) throws IOException {
@@ -1477,6 +1519,17 @@ public class MainActivity extends Activity {
             confirmAndExit();
             return;
         }
+        if (webView != null && !isShowingPreloadedUi()) {
+            webView.evaluateJavascript("window.__tv && window.__tv.closeOverlay ? window.__tv.closeOverlay() : false;", val -> {
+                if ("true".equals(val)) return;
+                if (webView != null && webView.canGoBack()) {
+                    webView.goBack();
+                } else {
+                    confirmAndExit();
+                }
+            });
+            return;
+        }
         if (webView != null && webView.canGoBack()) {
             webView.goBack();
             return;
@@ -1645,6 +1698,13 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public void openMenu() {
             handler.post(MainActivity.this::openTvMenu);
+        }
+
+        @JavascriptInterface
+        public void showBadge(final String msg) {
+            if (msg != null && !msg.isEmpty()) {
+                handler.post(() -> showModeBadge(msg));
+            }
         }
 
         @JavascriptInterface

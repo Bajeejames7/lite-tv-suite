@@ -127,9 +127,9 @@
   window.addEventListener('scroll', scheduleRingSync, { passive: true, capture: true });
   window.addEventListener('resize', scheduleRingSync, { passive: true });
 
-  // ---------- 2. Fast Candidate Discovery (ZERO getComputedStyle in move()!) ----------
+  // ---------- 2. Fast Candidate Discovery ----------
   var FAST_SELECTOR =
-    'a[href],button,input:not([type="hidden"]),select,textarea,summary,iframe,[role="button"],[role="link"],[role="tab"],[onclick],[tabindex="0"],[data-tvnav="1"]';
+    'a[href],button,input:not([type="hidden"]),select,textarea,summary,iframe,[role="button"],[role="link"],[role="tab"],[role="combobox"],[role="option"],[role="menuitem"],[onclick],[tabindex="0"],[data-tvnav="1"]';
 
   // Narrow selector for clickable SPA cards (never scans all 3000 <div>s!)
   var CARD_HINT_SELECTOR =
@@ -145,6 +145,260 @@
   ].join(',');
 
   var CONSENT_REGEX = /^(accept(\s+all)?|agree|i\s+agree|allow(\s+all)?|got\s+it|consent|ok|okay|continue)$/i;
+  var PREFERRED_SERVERS = ['Vidpro', 'V2', 'Premium', '4K', 'Rive', 'Flicky', 'Peachify'];
+  var autoSwitchCount = 0;
+  var triedServers = {};
+  var lastDeadAt = 0;
+
+  function isWatchPage() {
+    try { return (location.pathname || '').indexOf('/watch') === 0; } catch (e) { return false; }
+  }
+
+  function showTvBadge(msg) {
+    try {
+      if (window.VidboxBridge && typeof window.VidboxBridge.showBadge === 'function') {
+        window.VidboxBridge.showBadge(String(msg));
+      }
+    } catch (e) {}
+  }
+
+  function isInteractable(el) {
+    if (!el || !document.contains(el)) return false;
+    try {
+      var cur = el;
+      for (var depth = 0; depth < 6 && cur && cur !== document.documentElement; depth++) {
+        var cs = window.getComputedStyle(cur);
+        if (!cs) break;
+        if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity) < 0.05) return false;
+        if (depth === 0 && cs.pointerEvents === 'none') return false;
+        cur = cur.parentElement;
+      }
+      return true;
+    } catch (e) {
+      return true;
+    }
+  }
+
+  function isDragOrJunkServerBtn(el) {
+    if (!el) return true;
+    if (el.getAttribute('aria-roledescription') === 'sortable') return true;
+    var aria = (el.getAttribute('aria-label') || '').toLowerCase();
+    var title = (el.getAttribute('title') || '').toLowerCase();
+    if (aria.indexOf('move ') === 0 || aria.indexOf('add custom server') !== -1) return true;
+    if (title.indexOf('drag') !== -1) return true;
+    var txt = (el.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
+    if (txt === 'add server') return true;
+    var cls = typeof el.className === 'string' ? el.className : '';
+    if (cls.indexOf('cursor-grab') !== -1 || cls.indexOf('drag') !== -1) return true;
+    return false;
+  }
+
+  function isExternalDownloadLink(el) {
+    if (!el) return false;
+    var href = (el.getAttribute('href') || '').toLowerCase();
+    if (href.indexOf('moviesdl.') !== -1 || href.indexOf('/download') !== -1) return true;
+    var title = (el.getAttribute('title') || '').toLowerCase();
+    if (title.indexOf('download app') !== -1) return true;
+    return false;
+  }
+
+  function findActiveVideoIframe() {
+    var frames = document.querySelectorAll('iframe');
+    var vw = window.innerWidth;
+    var best = null;
+    for (var i = 0; i < frames.length; i++) {
+      var f = frames[i];
+      var src = (f.getAttribute('src') || f.src || '').trim();
+      if (!src || src === 'about:blank') continue;
+      var fr = f.getBoundingClientRect();
+      if (fr.width < 280 || fr.height < 160 || fr.right <= 0 || fr.left >= vw) continue;
+      try {
+        var cs = window.getComputedStyle(f);
+        if (cs && (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity) < 0.1)) continue;
+      } catch (e) {}
+      best = f;
+      break;
+    }
+    return best;
+  }
+
+  function findSelectServerButton() {
+    var btns = document.querySelectorAll('button');
+    for (var i = 0; i < btns.length; i++) {
+      var b = btns[i];
+      if (b.closest('#__tv_watch_bar')) continue;
+      var txt = (b.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
+      if (txt === 'select a server' || txt === 'change server' || txt === 'servers') {
+        var r = b.getBoundingClientRect();
+        if (r.width > 40 && r.height > 20 && isInteractable(b)) return b;
+      }
+    }
+    return null;
+  }
+
+  /** Finds all clickable server cards (optionally only when the server picker overlay is currently open). */
+  function findServerButtons(onlyOpen) {
+    var out = [];
+    var grids = document.querySelectorAll('[class*="grid-cols-"]');
+    for (var g = 0; g < grids.length; g++) {
+      var grid = grids[g];
+      if (!grid.querySelector('button[title*="Drag" i], button[aria-label^="Move " i], button[aria-label*="custom server" i]')) {
+        continue;
+      }
+      var btns = grid.querySelectorAll('button');
+      for (var i = 0; i < btns.length; i++) {
+        var b = btns[i];
+        if (isDragOrJunkServerBtn(b)) continue;
+        var txt = (b.textContent || '').replace(/\s+/g, ' ').trim();
+        if (!txt || txt.length > 26) continue;
+        if (onlyOpen) {
+          var r = b.getBoundingClientRect();
+          if (r.width < 30 || r.height < 20 || !isInteractable(b)) continue;
+        }
+        out.push(b);
+      }
+    }
+    return out;
+  }
+
+  function isServerPickerOpen() {
+    return findServerButtons(true).length >= 2;
+  }
+
+  // ---------- Sleek TV Watch Control Bar (injected ONLY on /watch/ pages!) ----------
+  var watchBarEl = null;
+  function sendMediaToPlayer(action, badgeText) {
+    var handled = false;
+    try {
+      if (window.__vidboostApi && typeof window.__vidboostApi.media === 'function') {
+        handled = !!window.__vidboostApi.media(action);
+      }
+    } catch (e) {}
+    if (!handled && action === 'toggle') {
+      var f = findActiveVideoIframe();
+      if (f && window.VidboxBridge && typeof window.VidboxBridge.tapCssPoint === 'function') {
+        var fr = f.getBoundingClientRect();
+        window.VidboxBridge.tapCssPoint(fr.left + fr.width * 0.5, fr.top + fr.height * 0.5);
+      }
+    }
+    if (badgeText) showTvBadge(badgeText);
+  }
+
+  function ensureWatchBar() {
+    if (!isWatchPage()) {
+      if (watchBarEl && watchBarEl.parentNode) watchBarEl.parentNode.removeChild(watchBarEl);
+      watchBarEl = null;
+      return null;
+    }
+    if (watchBarEl && document.contains(watchBarEl)) return watchBarEl;
+    var host = document.body;
+    if (!host) return null;
+
+    var bar = document.createElement('div');
+    bar.id = '__tv_watch_bar';
+    bar.style.cssText =
+      'position:fixed !important;left:50% !important;bottom:8px !important;' +
+      'transform:translateX(-50%) !important;z-index:2147483630 !important;' +
+      'display:flex !important;align-items:center !important;gap:8px !important;' +
+      'padding:6px 10px !important;border-radius:14px !important;' +
+      'background:rgba(10,15,24,0.92) !important;' +
+      'border:1px solid rgba(255,255,255,0.22) !important;' +
+      'box-shadow:0 8px 26px rgba(0,0,0,0.72) !important;';
+
+    function makeCtrl(id, label, accent, onClick) {
+      var b = document.createElement('button');
+      b.type = 'button';
+      b.id = id;
+      b.setAttribute('data-tvwatch', '1');
+      b.textContent = label;
+      b.style.cssText =
+        'appearance:none !important;border:1px solid ' + (accent ? 'rgba(0,229,255,0.55)' : 'rgba(255,255,255,0.18)') + ' !important;' +
+        'background:' + (accent ? 'rgba(0,229,255,0.16)' : 'rgba(255,255,255,0.08)') + ' !important;' +
+        'color:#F4F8FF !important;font:600 13px/1.2 -apple-system,BlinkMacSystemFont,sans-serif !important;' +
+        'padding:7px 14px !important;border-radius:9px !important;cursor:pointer !important;' +
+        'white-space:nowrap !important;';
+      b.addEventListener('click', function (ev) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        onClick();
+      });
+      return b;
+    }
+
+    bar.appendChild(makeCtrl('__tv_btn_server', 'Servers', true, function () {
+      var sb = findSelectServerButton();
+      if (sb) {
+        sb.click();
+        setTimeout(function () {
+          var openSrvs = findServerButtons(true);
+          if (openSrvs.length) focusEl(openSrvs[0]);
+        }, 180);
+      } else {
+        showTvBadge('No server list on this page');
+      }
+    }));
+    bar.appendChild(makeCtrl('__tv_btn_play', 'Play / Pause', false, function () {
+      sendMediaToPlayer('toggle', 'Play / Pause');
+    }));
+    bar.appendChild(makeCtrl('__tv_btn_rew', '-10s', false, function () {
+      sendMediaToPlayer('rew', '-10s');
+    }));
+    bar.appendChild(makeCtrl('__tv_btn_ff', '+10s', false, function () {
+      sendMediaToPlayer('ff', '+10s');
+    }));
+    bar.appendChild(makeCtrl('__tv_btn_fs', 'Fullscreen', true, function () {
+      sendMediaToPlayer('fullscreen', 'Fullscreen');
+    }));
+
+    host.appendChild(bar);
+    watchBarEl = bar;
+    return bar;
+  }
+
+  function switchToNextFallbackServer(deadUrl) {
+    if (!isWatchPage()) return false;
+    var now = Date.now();
+    if (now - lastDeadAt < 1800) return false;
+    if (autoSwitchCount >= 4) return false;
+    lastDeadAt = now;
+
+    var allServers = findServerButtons(false);
+    if (!allServers.length) return false;
+
+    // Remember the first/default server as tried so we don't re-click it
+    if (autoSwitchCount === 0 && allServers[0]) {
+      var defName = (allServers[0].textContent || '').replace(/\s+/g, ' ').trim();
+      if (defName) triedServers[defName.toLowerCase()] = true;
+    }
+
+    var pick = null;
+    for (var p = 0; p < PREFERRED_SERVERS.length && !pick; p++) {
+      var want = PREFERRED_SERVERS[p].toLowerCase();
+      if (triedServers[want]) continue;
+      for (var i = 0; i < allServers.length; i++) {
+        var name = (allServers[i].textContent || '').replace(/\s+/g, ' ').trim();
+        if (name.toLowerCase() === want) { pick = allServers[i]; break; }
+      }
+    }
+    if (!pick) {
+      for (var j = 0; j < allServers.length; j++) {
+        var nm = (allServers[j].textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
+        if (nm && !triedServers[nm]) { pick = allServers[j]; break; }
+      }
+    }
+    if (!pick) return false;
+
+    var pickName = (pick.textContent || '').replace(/\s+/g, ' ').trim();
+    triedServers[pickName.toLowerCase()] = true;
+    autoSwitchCount++;
+    showTvBadge('Server unavailable \u2022 Switching to ' + pickName);
+    try { pick.click(); } catch (e) {}
+    setTimeout(function () {
+      var f = findActiveVideoIframe();
+      if (f) focusEl(f);
+    }, 350);
+    return true;
+  }
 
   function isTextInput(el) {
     if (!el) return false;
@@ -159,22 +413,33 @@
     return false;
   }
 
-  // Hide annoying server-switch banners AND floating bottom-right chatbot bubbles
+  // Hide annoying leaf-only server-nag text AND floating bottom-right chatbot bubbles
+  // NEVER hide containers that wrap iframes, buttons, links, or videos!
   function hideNagBanners() {
     try {
-      var els = document.querySelectorAll('div,section,aside,p,span');
+      var els = document.querySelectorAll('p,span,div');
       for (var i = 0; i < els.length; i++) {
         var el = els[i];
-        if (el.__tvHidden || el.children.length > 4) continue;
+        if (el.__tvHidden || el.children.length > 0) continue;
+        if (el.closest('button,a,#__tv_watch_bar')) continue;
         var t = (el.textContent || '').toLowerCase();
-        if (t.length > 18 && t.length < 180 &&
+        if (t.length > 18 && t.length < 140 &&
             (t.indexOf('switch to other server') !== -1 || t.indexOf('default server doesnt work') !== -1 || t.indexOf("default server doesn't work") !== -1)) {
-          var target = el;
-          if (target.parentElement && target.parentElement.getBoundingClientRect().height < 84) {
-            target = target.parentElement;
+          var er = el.getBoundingClientRect();
+          if (er.height > 0 && er.height < 48) {
+            var target = el;
+            // Safely collapse the slim red notice bar itself, NEVER a container holding an iframe/video/select-server
+            var p = el.parentElement;
+            if (p && !p.querySelector('iframe,video,a[href]') && p.getBoundingClientRect().height < 56) {
+              target = p;
+              var gp = p.parentElement;
+              if (gp && !gp.querySelector('iframe,video,a[href]') && gp.getBoundingClientRect().height < 56) {
+                target = gp;
+              }
+            }
+            target.style.setProperty('display', 'none', 'important');
+            target.__tvHidden = true;
           }
-          target.style.setProperty('display', 'none', 'important');
-          target.__tvHidden = true;
         }
       }
       // Hide floating circular bottom-right AI chatbot button over movies
@@ -183,7 +448,7 @@
       var btns = document.querySelectorAll('button,a');
       for (var b = 0; b < btns.length; b++) {
         var btn = btns[b];
-        if (btn.__tvHidden) continue;
+        if (btn.__tvHidden || btn.closest('#__tv_watch_bar')) continue;
         var txt = (btn.textContent || '').trim();
         if (txt.length > 2) continue;
         var br = btn.getBoundingClientRect();
@@ -199,27 +464,36 @@
     } catch (e) {}
   }
 
-  // Auto-focus Play on /movie/ & /tv/ detail pages, or the video player iframe on /watch/ pages
+  // Auto-focus Play on /movie/ & /tv/ detail pages, or the active video iframe on /watch/ pages
   var autoFocusedPath = '';
   function tryAutoFocusPrimary() {
     var path = '';
     try { path = location.pathname || ''; } catch (e) {}
-    if (!path || autoFocusedPath === path) return;
+    if (!path) return;
+
+    if (isWatchPage()) ensureWatchBar();
+    else if (watchBarEl && watchBarEl.parentNode) {
+      watchBarEl.parentNode.removeChild(watchBarEl);
+      watchBarEl = null;
+    }
+
+    if (autoFocusedPath === path) return;
 
     var isDetail = path.indexOf('/movie/') === 0 || path.indexOf('/tv/') === 0;
     var isWatch = path.indexOf('/watch') === 0;
     if (!isDetail && !isWatch) return;
 
-    // On /watch/, override focus if it accidentally landed on the top-left Back arrow before iframe mounted
     if (currentEl && document.contains(currentEl)) {
       if (!isWatch) return;
-      if (currentEl.tagName === 'IFRAME') { autoFocusedPath = path; return; }
+      if (currentEl.tagName === 'IFRAME' || currentEl.closest('#__tv_watch_bar')) {
+        autoFocusedPath = path;
+        return;
+      }
       var cr = currentEl.getBoundingClientRect();
       if (cr.top > 120) return;
     }
 
     var vh = window.innerHeight;
-    var vw = window.innerWidth;
 
     if (isDetail) {
       var btns = document.querySelectorAll('button,a[href]');
@@ -236,15 +510,16 @@
         }
       }
     } else if (isWatch) {
-      var frames = document.querySelectorAll('iframe');
-      for (var j = 0; j < frames.length; j++) {
-        var f = frames[j];
-        var fr = f.getBoundingClientRect();
-        if (fr.width >= 300 && fr.height >= 180 && fr.right > 0 && fr.bottom > 0 && fr.left < vw) {
-          autoFocusedPath = path;
-          focusEl(f);
-          return;
-        }
+      var activeFrame = findActiveVideoIframe();
+      if (activeFrame) {
+        autoFocusedPath = path;
+        focusEl(activeFrame);
+        return;
+      }
+      var selBtn = findSelectServerButton();
+      if (selBtn) {
+        autoFocusedPath = path;
+        focusEl(selBtn);
       }
     }
   }
@@ -329,8 +604,16 @@
     if (p && p !== lastKnownPath) {
       lastKnownPath = p;
       autoFocusedPath = '';
+      autoSwitchCount = 0;
+      triedServers = {};
+      lastDeadAt = 0;
       currentEl = null;
       if (ringEl) ringEl.style.opacity = '0';
+      if (isWatchPage()) ensureWatchBar();
+      else if (watchBarEl && watchBarEl.parentNode) {
+        watchBarEl.parentNode.removeChild(watchBarEl);
+        watchBarEl = null;
+      }
       setTimeout(tryAutoFocusPrimary, 250);
       setTimeout(tryAutoFocusPrimary, 1000);
       setTimeout(tryAutoFocusPrimary, 2500);
@@ -351,6 +634,9 @@
     onRouteMaybeChanged();
     hideNagBanners();
     tryAutoFocusPrimary();
+    if (currentEl && document.contains(currentEl)) {
+      positionRing(currentEl, true);
+    }
     if (idleTimer) return;
     idleTimer = setTimeout(function () {
       idleTimer = null;
@@ -372,19 +658,97 @@
     });
   } catch (e) {}
 
-  // Detect if a modal/dialog (like Server Picker) is open so D-pad scans ONLY inside it (< 0.3ms!)
+  // Detect if a modal/dialog or Radix popover/listbox is open so D-pad scans ONLY inside it
   function findActiveModal() {
-    var dialogs = document.querySelectorAll('[role="dialog"],[aria-modal="true"]');
+    var dialogs = document.querySelectorAll('[role="dialog"],[aria-modal="true"],[role="listbox"],[data-radix-popper-content-wrapper]');
     for (var i = dialogs.length - 1; i >= 0; i--) {
       var d = dialogs[i];
       var r = d.getBoundingClientRect();
-      if (r.width > 120 && r.height > 120) return d;
+      if (r.width > 90 && r.height > 70 && isInteractable(d)) return d;
     }
     return null;
   }
 
-  // ---------- 3. Ultra-Fast Spatial Movement (< 2ms per keypress!) ----------
+  /** Strict, clutter-free watch-page candidates: ONLY active player, server picker, watch bar, & TV season/episodes. */
+  function watchPageCandidates() {
+    var out = [];
+    var seen = [];
+    function pushEl(el) {
+      if (!el || seen.indexOf(el) !== -1) return;
+      var r = el.getBoundingClientRect();
+      if (r.width < 12 || r.height < 12) return;
+      seen.push(el);
+      out.push({ el: el, r: r });
+    }
+
+    // 1. If Server Picker grid is OPEN, lock D-pad strictly inside server tiles (+ Select a server toggle)
+    var openServers = findServerButtons(true);
+    if (openServers.length >= 2) {
+      var toggleBtn = findSelectServerButton();
+      if (toggleBtn) pushEl(toggleBtn);
+      for (var s = 0; s < openServers.length; s++) pushEl(openServers[s]);
+      return out;
+    }
+
+    // 2. If a Season dropdown / dialog is open, lock D-pad strictly inside it
+    var modal = findActiveModal();
+    if (modal) {
+      var mNodes = modal.querySelectorAll('button,a,[role="option"],[role="menuitem"],[role="button"]');
+      for (var m = 0; m < mNodes.length; m++) {
+        var mn = mNodes[m];
+        if (mn.disabled || isDragOrJunkServerBtn(mn) || isExternalDownloadLink(mn)) continue;
+        if (isInteractable(mn)) pushEl(mn);
+      }
+      if (out.length) return out;
+    }
+
+    // 3. Normal Watch view: ONLY essential controls (no site header clutter, no download ads, no footer!)
+    var selBtn = findSelectServerButton();
+    if (selBtn) pushEl(selBtn);
+
+    var activeFrame = findActiveVideoIframe();
+    if (activeFrame) pushEl(activeFrame);
+
+    var bar = ensureWatchBar();
+    if (bar) {
+      var barBtns = bar.querySelectorAll('button');
+      for (var b = 0; b < barBtns.length; b++) pushEl(barBtns[b]);
+    }
+
+    // Keep TV show Season combobox, Next/Prev Episode buttons, Episode cards, and Watchlist toggle
+    var vh = window.innerHeight;
+    var extras = document.querySelectorAll('button,a,[role="combobox"],[role="option"]');
+    for (var i = 0; i < extras.length; i++) {
+      var el = extras[i];
+      if (el.disabled || el.closest('#__tv_watch_bar') || el.closest('footer')) continue;
+      if (isDragOrJunkServerBtn(el) || isExternalDownloadLink(el)) continue;
+      var r = el.getBoundingClientRect();
+      // Exclude top site navbar icons (y < 76) and far-offscreen footer links
+      if (r.top < 76 || r.bottom < -220 || r.top > vh + 420) continue;
+      if (r.width < 20 || r.height < 16 || !isInteractable(el)) continue;
+
+      var role = (el.getAttribute('role') || '').toLowerCase();
+      var txt = (el.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
+      var inEpList = !!el.closest('[data-radix-scroll-area-viewport]');
+      var isEssential =
+        role === 'combobox' ||
+        role === 'option' ||
+        inEpList ||
+        txt.indexOf('watchlist') !== -1 ||
+        txt.indexOf('season') !== -1 ||
+        txt.indexOf('episode') !== -1 ||
+        txt.indexOf('next') !== -1 ||
+        txt.indexOf('prev') !== -1 ||
+        txt.indexOf('auto') !== -1;
+      if (isEssential) pushEl(el);
+    }
+    return out;
+  }
+
+  // ---------- 3. Ultra-Fast Spatial Movement ----------
   function fastCandidates() {
+    if (isWatchPage()) return watchPageCandidates();
+
     var out = [];
     var vh = window.innerHeight;
     var vw = window.innerWidth;
@@ -396,16 +760,17 @@
     for (var i = 0; i < nodes.length; i++) {
       var el = nodes[i];
       if (el.disabled || el.getAttribute('aria-hidden') === 'true') continue;
-      // Skip drag/reorder 6-dot handles on server cards so D-pad jumps cleanly server-to-server
-      if (el.getAttribute('aria-roledescription') === 'sortable') continue;
-      var cls = typeof el.className === 'string' ? el.className : '';
-      if (cls.indexOf('cursor-grab') !== -1 || cls.indexOf('drag') !== -1) continue;
+      if (isDragOrJunkServerBtn(el) || isExternalDownloadLink(el)) continue;
 
       var r = el.getBoundingClientRect();
-      if (el.tagName === 'IFRAME' && (r.width < 280 || r.height < 160)) continue;
+      if (el.tagName === 'IFRAME') {
+        var fsrc = (el.getAttribute('src') || el.src || '').trim();
+        if (!fsrc || fsrc === 'about:blank' || r.width < 280 || r.height < 160) continue;
+      }
       if (r.width < 10 || r.height < 10) continue;
       if (r.bottom < -marginY || r.top > vh + marginY) continue;
       if (r.right < -marginX || r.left > vw + marginX) continue;
+      if (!isInteractable(el)) continue;
 
       // Skip tiny icon-only buttons sitting inside movie poster cards or server cards (bookmark '+' / drag '::')
       var txt = (el.textContent || '').trim();
@@ -417,7 +782,6 @@
             (p2 && p2.querySelector('a[href*="/movie"],a[href*="/tv"],a[href*="/watch"]'))) {
           continue;
         }
-        // Inside server modal, skip tiny non-Close icon handles next to server names
         if (scope !== document && r.width <= 36) continue;
       }
       out.push({ el: el, r: r });
@@ -478,6 +842,10 @@
   }
 
   function scrollElementIntoSafeZone(el) {
+    // Don't jerk the viewport when focusing the fixed watch bar, server picker, or centered video iframe!
+    if (el.closest && el.closest('#__tv_watch_bar')) return;
+    if (isWatchPage() && (el.tagName === 'IFRAME' || isServerPickerOpen())) return;
+
     var r = el.getBoundingClientRect();
     var vh = window.innerHeight;
     var vw = window.innerWidth;
@@ -524,8 +892,51 @@
     if (!list.length) return false;
 
     var cur = activeEl();
-    if (!cur) {
-      // First press: prefer Play button or top-left visible item
+    if (cur && isWatchPage() && !isServerPickerOpen()) {
+      // Explicit zero-trap transitions on /watch/ between Select-a-server <-> Video Player <-> Watch Bar!
+      var selBtn = findSelectServerButton();
+      var activeFrame = findActiveVideoIframe();
+      if (cur.tagName === 'IFRAME') {
+        if (dir === 'up' && selBtn) {
+          focusEl(selBtn);
+          return true;
+        }
+        if (dir === 'down') {
+          var playCtrl = document.getElementById('__tv_btn_play') || document.getElementById('__tv_btn_server');
+          if (playCtrl) {
+            focusEl(playCtrl);
+            return true;
+          }
+        }
+        if (dir === 'left') {
+          sendMediaToPlayer('rew', '\u23EA -10s');
+          return true;
+        }
+        if (dir === 'right') {
+          sendMediaToPlayer('ff', '\u23E9 +10s');
+          return true;
+        }
+      } else if (selBtn && cur === selBtn && dir === 'down' && activeFrame) {
+        focusEl(activeFrame);
+        return true;
+      } else if (cur.closest && cur.closest('#__tv_watch_bar')) {
+        var barBtns = Array.prototype.slice.call(document.querySelectorAll('#__tv_watch_bar button'));
+        var bi = barBtns.indexOf(cur);
+        if (dir === 'left' && bi > 0) { focusEl(barBtns[bi - 1]); return true; }
+        if (dir === 'right' && bi >= 0 && bi < barBtns.length - 1) { focusEl(barBtns[bi + 1]); return true; }
+        if (dir === 'up' && activeFrame) { focusEl(activeFrame); return true; }
+        if (dir === 'up' && selBtn) { focusEl(selBtn); return true; }
+      }
+    }
+
+    if (!cur || (isWatchPage() && !isInteractable(cur))) {
+      // First press: prefer Play button, active iframe, or first open server card
+      if (isWatchPage()) {
+        var openSrvs = findServerButtons(true);
+        if (openSrvs.length) { focusEl(openSrvs[0]); return true; }
+        var af = findActiveVideoIframe();
+        if (af) { focusEl(af); return true; }
+      }
       var bestFirst = null;
       var vh = window.innerHeight;
       var vw = window.innerWidth;
@@ -595,6 +1006,11 @@
       return true;
     }
 
+    // Never scroll off the /watch/ player onto the site footer when Server Picker or Watch Bar is at the edge
+    if (isWatchPage() && (isServerPickerOpen() || (cur && cur.closest && cur.closest('#__tv_watch_bar')))) {
+      return false;
+    }
+
     // Smooth fallback page scroll when reaching bottom/top edge
     var stepY = Math.round(window.innerHeight * 0.45);
     if (dir === 'down') {
@@ -612,16 +1028,14 @@
     tryAutoFocusPrimary();
     var cur = activeEl();
     if (!cur) {
-      // On /watch/ pages, if no focus yet, tap center of the video iframe instead of hitting the Back arrow!
-      if ((location.pathname || '').indexOf('/watch') === 0) {
-        var frames = document.querySelectorAll('iframe');
-        for (var i = 0; i < frames.length; i++) {
-          var fr0 = frames[i].getBoundingClientRect();
-          if (fr0.width >= 300 && fr0.height >= 180 && window.VidboxBridge && window.VidboxBridge.tapCssPoint) {
-            focusEl(frames[i]);
-            window.VidboxBridge.tapCssPoint(fr0.left + fr0.width * 0.5, fr0.top + fr0.height * 0.5);
-            return true;
-          }
+      // On /watch/ pages, if no focus yet, tap center of the active video iframe instead of hitting Back!
+      if (isWatchPage()) {
+        var af0 = findActiveVideoIframe();
+        if (af0 && window.VidboxBridge && window.VidboxBridge.tapCssPoint) {
+          var fr0 = af0.getBoundingClientRect();
+          focusEl(af0);
+          window.VidboxBridge.tapCssPoint(fr0.left + fr0.width * 0.5, fr0.top + fr0.height * 0.5);
+          return true;
         }
       }
       move('down');
@@ -652,6 +1066,9 @@
         return true;
       }
     }
+    var wasOpenServer = isWatchPage() && isServerPickerOpen() && cur !== findSelectServerButton();
+    var wasSelectServerToggle = isWatchPage() && cur === findSelectServerButton();
+
     try { cur.focus({ preventScroll: true }); } catch (e) {}
     try {
       var cr = cur.getBoundingClientRect();
@@ -661,6 +1078,24 @@
       cur.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true, clientX: cx, clientY: cy }));
     } catch (e) {}
     cur.click();
+
+    if (wasSelectServerToggle) {
+      setTimeout(function () {
+        var openSrvs = findServerButtons(true);
+        if (openSrvs.length) focusEl(openSrvs[0]);
+        else {
+          var af = findActiveVideoIframe();
+          if (af) focusEl(af);
+        }
+      }, 180);
+    } else if (wasOpenServer) {
+      var srvName = (cur.textContent || '').replace(/\s+/g, ' ').trim();
+      if (srvName) showTvBadge('Server: ' + srvName);
+      setTimeout(function () {
+        var af2 = findActiveVideoIframe();
+        if (af2) focusEl(af2);
+      }, 320);
+    }
     return true;
   }
 
@@ -712,6 +1147,28 @@
       if (!enabled) return false;
       if (dir === 'enter') return clickFocused();
       return move(dir);
+    },
+    onServerDead: function (deadUrl) {
+      return switchToNextFallbackServer(deadUrl);
+    },
+    closeOverlay: function () {
+      if (isWatchPage() && isServerPickerOpen()) {
+        var sb = findSelectServerButton();
+        if (sb) sb.click();
+        setTimeout(function () {
+          var af = findActiveVideoIframe();
+          if (af) focusEl(af);
+        }, 160);
+        return true;
+      }
+      var modal = findActiveModal();
+      if (modal) {
+        try {
+          document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', keyCode: 27, bubbles: true }));
+        } catch (e) {}
+        return true;
+      }
+      return false;
     },
     media: function (action) {
       var v = findVideo(document);

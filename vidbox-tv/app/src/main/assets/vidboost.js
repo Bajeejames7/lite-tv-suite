@@ -354,11 +354,12 @@
     ensureHud();
   }
 
-  // ---------- Auto-dismiss embed click-to-load splash gates (e.g. primesrc.me a.spla) ----------
+  // ---------- Auto-dismiss embed click-to-load splash gates (e.g. primesrc.me a.spla, big play overlays) ----------
   // Eliminates needing an extra click (and prevents popunder href on target="_blank") so Play starts right away!
   var splaClicked = false;
+  var bootAt = Date.now();
   function tryAutoStartEmbed() {
-    if (splaClicked) return;
+    if (splaClicked || Date.now() - bootAt > 12000) return;
     try {
       var spla = document.querySelector('a.spla');
       if (spla) {
@@ -369,7 +370,24 @@
         } catch (e) {}
         setTimeout(function () {
           try { spla.click(); } catch (e) {}
-        }, 350);
+        }, 300);
+        return;
+      }
+      // Common HTML5 player centered big-play overlays (Video.js, Plyr, JWPlayer) when video hasn't started
+      var v = mainVideo();
+      if (v && !v.paused && v.currentTime > 0.2) {
+        splaClicked = true;
+        return;
+      }
+      var bigPlay = document.querySelector('.vjs-big-play-button, .plyr__control--overlaid, .jw-display-icon-container');
+      if (bigPlay) {
+        var br = bigPlay.getBoundingClientRect();
+        if (br.width >= 36 && br.height >= 36) {
+          splaClicked = true;
+          setTimeout(function () {
+            try { bigPlay.click(); } catch (e) {}
+          }, 350);
+        }
       }
     } catch (e) {}
   }
@@ -424,6 +442,17 @@
       if (action === 'ff') { v.currentTime = Math.min(v.duration || (v.currentTime + 10), v.currentTime + 10); return true; }
       if (action === 'rew') { v.currentTime = Math.max(0, v.currentTime - 10); return true; }
       if (action === 'stop') { v.pause(); v.currentTime = 0; return true; }
+      if (action === 'fullscreen') {
+        if (document.fullscreenElement) {
+          if (document.exitFullscreen) document.exitFullscreen();
+          return true;
+        }
+        var target = v.parentElement && v.parentElement.clientWidth >= v.clientWidth ? v.parentElement : v;
+        if (target.requestFullscreen) { target.requestFullscreen(); return true; }
+        if (v.requestFullscreen) { v.requestFullscreen(); return true; }
+        if (v.webkitRequestFullscreen) { v.webkitRequestFullscreen(); return true; }
+        if (v.webkitEnterFullscreen) { v.webkitEnterFullscreen(); return true; }
+      }
     } catch (e) {}
     return false;
   }
