@@ -243,6 +243,7 @@ public class MainActivity extends Activity {
     private WebChromeClient webChromeClient;
     private View customView;
     private WebChromeClient.CustomViewCallback customViewCallback;
+    private volatile boolean cinemaFullscreen = false;
 
     // Virtual mouse cursor mode state
     private boolean cursorMode = false;
@@ -888,6 +889,7 @@ public class MainActivity extends Activity {
             @Override
             public void onPageStarted(WebView view, String url, Bitmap favicon) {
                 scriptsInjectedForPage = false;
+                cinemaFullscreen = false;
                 hideErrorOverlay();
                 progressBar.setProgress(12);
                 progressBar.setVisibility(View.VISIBLE);
@@ -1515,6 +1517,14 @@ public class MainActivity extends Activity {
             hideCustomView();
             return;
         }
+        if (cinemaFullscreen) {
+            cinemaFullscreen = false;
+            if (webView != null) {
+                webView.evaluateJavascript("window.__tv && window.__tv.setFullscreen(false);", null);
+            }
+            showModeBadge("Exited Fullscreen");
+            return;
+        }
         if (errorOverlay.getVisibility() == View.VISIBLE) {
             confirmAndExit();
             return;
@@ -1708,6 +1718,12 @@ public class MainActivity extends Activity {
         }
 
         @JavascriptInterface
+        public void setCinemaFullscreen(final boolean on) {
+            cinemaFullscreen = on;
+            handler.post(MainActivity.this::hideSystemBars);
+        }
+
+        @JavascriptInterface
         public void tapCssPoint(final float cssX, final float cssY) {
             handler.post(() -> {
                 View target = (customView != null) ? customViewContainer : webView;
@@ -1847,9 +1863,9 @@ public class MainActivity extends Activity {
             }
         }
 
-        // Fullscreen video D-pad shortcuts (Apple TV / Netflix remote feel):
-        // Left = -10s, Right = +10s, OK/Enter = Play/Pause
-        if (!cursorMode && customView != null) {
+        // Fullscreen video D-pad shortcuts (works for BOTH native WebChromeClient & Cinema Fullscreen):
+        // Left = -10s, Right = +10s, OK/Enter = Play/Pause, Back = exit Fullscreen
+        if (!cursorMode && (customView != null || cinemaFullscreen)) {
             if (keyCode == KeyEvent.KEYCODE_DPAD_LEFT) {
                 if (action == KeyEvent.ACTION_DOWN) {
                     dispatchMediaAction("rew", event);
@@ -1866,8 +1882,19 @@ public class MainActivity extends Activity {
             }
             if (keyCode == KeyEvent.KEYCODE_DPAD_CENTER || keyCode == KeyEvent.KEYCODE_ENTER) {
                 if (action == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0) {
-                    dispatchMediaAction("toggle", event);
+                    if (cinemaFullscreen && webView != null) {
+                        webView.evaluateJavascript(
+                                "window.__tv && window.__tv.toggleFullscreenPlay();", null);
+                    } else {
+                        dispatchMediaAction("toggle", event);
+                    }
                     showModeBadge("\u23EF Play / Pause");
+                }
+                return true;
+            }
+            if (keyCode == KeyEvent.KEYCODE_DPAD_UP || keyCode == KeyEvent.KEYCODE_DPAD_DOWN) {
+                if (action == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0 && cinemaFullscreen) {
+                    showModeBadge("OK Play/Pause  \u2022  Left/Right Seek  \u2022  Back Exit");
                 }
                 return true;
             }
