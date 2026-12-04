@@ -24,6 +24,20 @@
             android:process=":net"
             android:exported="false" />
 
+        <!-- Global CH+ / CH- screen brightness controller -->
+        <service
+            android:name=".BrightnessKeyService"
+            android:label="@string/brightness_service_label"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/brightness_service_config" />
+        </service>
+
         <activity
             android:name=".LauncherActivity"
             android:theme="@style/LiteLauncherTheme"

@@ -1,3 +1,5 @@
 <resources>
     <string name="app_name">Lite Home</string>
+    <string name="brightness_service_label">CH+/CH- Brightness Control</string>
+    <string name="brightness_service_desc">Remaps the remote CH+ and CH- buttons to control screen brightness everywhere.</string>
 </resources>
