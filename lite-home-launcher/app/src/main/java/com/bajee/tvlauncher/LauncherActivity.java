@@ -39,6 +39,8 @@ import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
+import android.os.storage.StorageManager;
+import android.os.storage.StorageVolume;
 import android.provider.Settings;
 import android.text.InputType;
 import android.text.TextPaint;
@@ -107,13 +109,30 @@ public class LauncherActivity extends Activity {
     private static final Set<String> AUTO_EXCLUDED_ROWS = new HashSet<>(Arrays.asList(
             "com.cultraview.setting",
             "com.android.settings",
-            "com.gelab.devenab"
+            "com.gelab.devenab",
+            "com.zeasn.launcher.ru",
+            "com.android.traceur"
+    ));
+
+    /** TV streaming apps that may only declare CATEGORY_LAUNCHER on some TV builds; keep them in TV Apps. */
+    private static final Set<String> PROMOTE_TO_TV_ROW = new HashSet<>(Arrays.asList(
+            "com.netflix.mediaclient",
+            "com.amazon.amazonvideo.livingroom",
+            "com.google.android.youtube.tv",
+            "org.smarttube.stable",
+            "com.vidbox.tv",
+            "com.community.mbox.tv"
     ));
 
     private static final List<String> DEFAULT_ORDER = Arrays.asList(
             "com.vidbox.tv",
-            "com.google.android.youtube.tv",
+            "com.community.mbox.tv",
             "org.smarttube.stable",
+            "com.google.android.youtube.tv",
+            "com.netflix.mediaclient",
+            "com.amazon.amazonvideo.livingroom",
+            "zeasn.open.technical.tv.store",
+            "com.android.vending",
             "com.plexapp.android",
             "com.stremio.one",
             "com.spotify.tv.android"
@@ -133,6 +152,9 @@ public class LauncherActivity extends Activity {
     private Bitmap activeWallpaperBmp;
     private TextView greetingView, clockView, dateView, weatherView, quickHintView;
     private View weatherPill;
+    private ImageView usbBtn;
+    private boolean usbConnected = false;
+    private String usbLabel = "USB Drive";
     private SystemStatsView statsView;
     private String weatherText = "";
     private int weatherCode = -1;
@@ -161,8 +183,16 @@ public class LauncherActivity extends Activity {
         public void run() {
             updateClockAndGreeting();
             if (statsView != null) statsView.refreshStats();
+            refreshUsbState(true);
             maybeAutoRotateWallpaper();
             handler.postDelayed(this, 2000L);
+        }
+    };
+
+    private final BroadcastReceiver mediaReceiver = new BroadcastReceiver() {
+        @Override
+        public void onReceive(Context context, Intent intent) {
+            handler.postDelayed(() -> refreshUsbState(true), 350L);
         }
     };
 
@@ -284,7 +314,18 @@ public class LauncherActivity extends Activity {
         IntentFilter nf = new IntentFilter(NetService.ACTION_DONE);
         if (Build.VERSION.SDK_INT >= 33) registerReceiver(netReceiver, nf, Context.RECEIVER_NOT_EXPORTED);
         else registerReceiver(netReceiver, nf);
+
+        IntentFilter mf = new IntentFilter();
+        mf.addAction(Intent.ACTION_MEDIA_MOUNTED);
+        mf.addAction(Intent.ACTION_MEDIA_UNMOUNTED);
+        mf.addAction(Intent.ACTION_MEDIA_EJECT);
+        mf.addAction(Intent.ACTION_MEDIA_REMOVED);
+        mf.addAction(Intent.ACTION_MEDIA_BAD_REMOVAL);
+        mf.addDataScheme("file");
+        registerReceiver(mediaReceiver, mf);
         receiversRegistered = true;
+
+        refreshUsbState(false);
     }
 
     @Override
@@ -308,6 +349,7 @@ public class LauncherActivity extends Activity {
     protected void onResume() {
         super.onResume();
         hideSystemBars();
+        refreshUsbState(false);
         handler.removeCallbacks(ticker);
         handler.post(ticker);
         maybeRefreshNet();
@@ -339,6 +381,7 @@ public class LauncherActivity extends Activity {
         if (receiversRegistered) {
             try { unregisterReceiver(pkgReceiver); } catch (Exception ignored) { }
             try { unregisterReceiver(netReceiver); } catch (Exception ignored) { }
+            try { unregisterReceiver(mediaReceiver); } catch (Exception ignored) { }
             receiversRegistered = false;
         }
         super.onDestroy();
@@ -502,6 +545,7 @@ public class LauncherActivity extends Activity {
         quick.setGravity(Gravity.END);
         quick.setClipChildren(false);
         rows[ROW_QUICK] = quick;
+        usbBtn = makeUsbQuickButton();
         quick.addView(makeQuickButton(R.drawable.ic_clean, "Boost RAM", v -> cleanRam()));
         quick.addView(makeQuickButton(R.drawable.ic_wallpaper, "Next Wallpaper", v -> nextWallpaper()));
         quick.addView(makeQuickButton(R.drawable.ic_wifi, "Wi-Fi", v -> openSettingsAction(Settings.ACTION_WIFI_SETTINGS)));
@@ -552,6 +596,119 @@ public class LauncherActivity extends Activity {
         lp.topMargin = dp(topMarginDp);
         content.addView(sec, lp);
         return sec;
+    }
+
+    /** Glowing emerald-rimmed USB button that pops into the top quick bar whenever a USB drive is attached. */
+    private ImageView makeUsbQuickButton() {
+        final ImageView btn = new ImageView(this);
+        btn.setImageResource(R.drawable.ic_usb);
+        btn.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        btn.setPadding(dp(9), dp(9), dp(9), dp(9));
+        btn.setContentDescription("USB Drive");
+        btn.setFocusable(true);
+        btn.setClickable(true);
+        final GradientDrawable idle = pill(Color.parseColor("#D60A1E1A"), 2, Color.parseColor("#B36CF2C2"));
+        final GradientDrawable focused = pill(Color.parseColor("#FAFFFFFF"), 0, 0);
+        btn.setBackground(idle);
+        btn.setColorFilter(Color.parseColor("#7CF7CC"), PorterDuff.Mode.SRC_IN);
+        btn.setOutlineProvider(ViewOutlineProvider.BACKGROUND);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(42), dp(42));
+        lp.leftMargin = dp(12);
+        btn.setLayoutParams(lp);
+        btn.setOnFocusChangeListener((v, f) -> {
+            btn.setBackground(f ? focused : idle);
+            btn.setColorFilter(Color.parseColor(f ? "#111318" : "#7CF7CC"), PorterDuff.Mode.SRC_IN);
+            v.animate().scaleX(f ? 1.16f : 1f).scaleY(f ? 1.16f : 1f)
+                    .translationZ(f ? dp(12) : 0).setDuration(220L).setInterpolator(EMPH).start();
+            if (f) {
+                if (quickHintView != null) {
+                    quickHintView.setText(usbLabel + " \u2022 Open Files");
+                    quickHintView.animate().alpha(0.95f).setDuration(180L).start();
+                }
+                onItemFocused(ROW_QUICK, v);
+            } else if (quickHintView != null && rowIndexOf(getCurrentFocus()) != ROW_QUICK) {
+                quickHintView.animate().alpha(0f).setDuration(150L).start();
+            }
+        });
+        btn.setOnClickListener(v -> pressThen(v, 1.16f, this::openUsbFileManager));
+        return btn;
+    }
+
+    /** Detects mounted removable USB drives via StorageManager + /storage fallback. */
+    private String detectUsbDriveLabel() {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                StorageManager sm = (StorageManager) getSystemService(Context.STORAGE_SERVICE);
+                if (sm != null) {
+                    for (StorageVolume vol : sm.getStorageVolumes()) {
+                        if (vol != null && vol.isRemovable()
+                                && Environment.MEDIA_MOUNTED.equals(vol.getState())) {
+                            String d = vol.getDescription(this);
+                            return (d != null && !d.trim().isEmpty()) ? d.trim() : "USB Drive";
+                        }
+                    }
+                }
+            }
+        } catch (Throwable ignored) { }
+        try {
+            File[] dirs = new File("/storage").listFiles();
+            if (dirs != null) {
+                for (File f : dirs) {
+                    String n = f.getName();
+                    if (!f.isDirectory() || n.startsWith(".")
+                            || "emulated".equalsIgnoreCase(n)
+                            || "self".equalsIgnoreCase(n)) continue;
+                    return "USB Drive";
+                }
+            }
+        } catch (Throwable ignored) { }
+        return null;
+    }
+
+    private void refreshUsbState(boolean announce) {
+        if (usbBtn == null || rows[ROW_QUICK] == null) return;
+        String found = detectUsbDriveLabel();
+        boolean nowConnected = (found != null);
+        if (nowConnected) usbLabel = found;
+        if (nowConnected == usbConnected) return;
+        usbConnected = nowConnected;
+        LinearLayout quick = rows[ROW_QUICK];
+        if (nowConnected) {
+            if (usbBtn.getParent() == null) {
+                usbBtn.setScaleX(0.6f);
+                usbBtn.setScaleY(0.6f);
+                usbBtn.setAlpha(0f);
+                quick.addView(usbBtn, 0);
+                usbBtn.animate().scaleX(1f).scaleY(1f).alpha(1f)
+                        .setDuration(260L).setInterpolator(EMPH).start();
+            }
+            if (announce) toast(usbLabel + " connected \u2022 Press Up to browse");
+        } else {
+            boolean wasFocused = usbBtn.hasFocus();
+            if (usbBtn.getParent() == quick) quick.removeView(usbBtn);
+            lastIndex[ROW_QUICK] = Math.max(0, Math.min(lastIndex[ROW_QUICK], quick.getChildCount() - 1));
+            if (wasFocused && quick.getChildCount() > 0) quick.getChildAt(0).requestFocus();
+            if (announce) toast("USB drive removed");
+        }
+    }
+
+    private void openUsbFileManager() {
+        try {
+            Intent fm = new Intent(Intent.ACTION_MAIN);
+            fm.setComponent(new ComponentName("com.cultraview.filemanager", "com.cultraview.filemanager.FileManager"));
+            fm.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED);
+            startActivity(fm);
+            return;
+        } catch (Exception ignored) { }
+        try {
+            Intent fb = getPackageManager().getLaunchIntentForPackage("com.cultraview.filemanager");
+            if (fb != null) {
+                fb.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                startActivity(fb);
+                return;
+            }
+        } catch (Exception ignored) { }
+        toast("File Manager not found");
     }
 
     private View makeQuickButton(int iconRes, String desc, View.OnClickListener onClick) {
@@ -642,7 +799,7 @@ public class LauncherActivity extends Activity {
         return tile;
     }
 
-    /** tvOS-style glass app tile: subtle resting sheen, dramatic lift + crisp white halo + specular flare on focus. */
+    /** Crisp cinema app tile matching native TV banner clarity: sharp corners, vivid art, bold bright focus frame. */
     private View makeAppCell(final LoadedCard lc, final int rowIdx, int wDp, int hDp) {
         final LinearLayout cell = new LinearLayout(this);
         cell.setOrientation(LinearLayout.VERTICAL);
@@ -651,8 +808,9 @@ public class LauncherActivity extends Activity {
         cell.setClickable(true);
         cell.setLongClickable(true);
 
+        final int cornerDp = (rowIdx == ROW_TV) ? 6 : 8;
         final FrameLayout art = new FrameLayout(this);
-        final int radius = dp(16);
+        final int radius = dp(cornerDp);
         art.setOutlineProvider(new ViewOutlineProvider() {
             @Override
             public void getOutline(View view, Outline outline) {
@@ -660,7 +818,7 @@ public class LauncherActivity extends Activity {
             }
         });
         art.setClipToOutline(true);
-        art.setBackgroundColor(Color.parseColor("#181D29"));
+        art.setBackgroundColor(Color.parseColor("#11151E"));
         art.setElevation(dp(4));
 
         if (lc.bmp != null) {
@@ -678,20 +836,14 @@ public class LauncherActivity extends Activity {
             art.addView(fb, matchParent());
         }
 
-        // Subtle resting hairline border so dark cards (Plex, Stremio, Vidbox) pop off any wallpaper
+        // Crisp hairline resting edge so dark cards pop cleanly off any wallpaper without washing out colors
         View idleRim = new View(this);
-        idleRim.setBackground(roundRect(Color.TRANSPARENT, 16, 1, Color.parseColor("#33FFFFFF")));
+        idleRim.setBackground(roundRect(Color.TRANSPARENT, cornerDp, 1, Color.parseColor("#2EFFFFFF")));
         art.addView(idleRim, matchParent());
 
-        // Apple TV top specular highlight + luminous pure-white focus frame
-        final View sheen = new View(this);
-        sheen.setBackground(new GradientDrawable(GradientDrawable.Orientation.TL_BR, new int[]{
-                Color.parseColor("#40FFFFFF"), Color.parseColor("#0DFFFFFF"), Color.TRANSPARENT}));
-        sheen.setAlpha(0f);
-        art.addView(sheen, matchParent());
-
+        // Crisp pure-white luminous focus frame (zero milky wash over bright TV logos)
         final View rim = new View(this);
-        rim.setBackground(roundRect(Color.TRANSPARENT, 16, 3, Color.WHITE));
+        rim.setBackground(roundRect(Color.TRANSPARENT, cornerDp, 3, Color.WHITE));
         rim.setAlpha(0f);
         art.addView(rim, matchParent());
 
@@ -700,7 +852,7 @@ public class LauncherActivity extends Activity {
         final TextView label = new TextView(this);
         label.setText(lc.meta.label);
         label.setTextColor(Color.WHITE);
-        label.setTextSize(15f);
+        label.setTextSize(14.5f);
         label.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
         label.setGravity(Gravity.CENTER_HORIZONTAL);
         label.setSingleLine(true);
@@ -708,24 +860,23 @@ public class LauncherActivity extends Activity {
         label.setAlpha(0f);
         softShadow(label);
         LinearLayout.LayoutParams llp = new LinearLayout.LayoutParams(dp(wDp), ViewGroup.LayoutParams.WRAP_CONTENT);
-        llp.topMargin = dp(11);
+        llp.topMargin = dp(9);
         cell.addView(label, llp);
 
         LinearLayout.LayoutParams lp = wrap();
-        lp.rightMargin = dp(24);
+        lp.rightMargin = dp(rowIdx == ROW_TV ? 18 : 20);
         cell.setLayoutParams(lp);
 
         cell.setOnFocusChangeListener((v, f) -> {
-            art.animate().scaleX(f ? 1.11f : 1f).scaleY(f ? 1.11f : 1f)
-                    .translationZ(f ? dp(24) : 0)
-                    .setDuration(f ? 260L : 210L).setInterpolator(EMPH).start();
-            sheen.animate().alpha(f ? 1f : 0f).setDuration(220L).setInterpolator(SOFT).start();
-            rim.animate().alpha(f ? 1f : 0f).setDuration(180L).start();
-            label.animate().alpha(f ? 1f : 0f).translationY(f ? dp(hDp) * 0.055f + dp(2) : 0f)
-                    .setDuration(f ? 250L : 140L).setInterpolator(EMPH).start();
+            art.animate().scaleX(f ? 1.09f : 1f).scaleY(f ? 1.09f : 1f)
+                    .translationZ(f ? dp(22) : 0)
+                    .setDuration(f ? 240L : 190L).setInterpolator(EMPH).start();
+            rim.animate().alpha(f ? 1f : 0f).setDuration(160L).start();
+            label.animate().alpha(f ? 1f : 0f).translationY(f ? dp(hDp) * 0.045f + dp(2) : 0f)
+                    .setDuration(f ? 220L : 130L).setInterpolator(EMPH).start();
             if (f) onItemFocused(rowIdx, v);
         });
-        cell.setOnClickListener(v -> pressThen(art, 1.11f, () -> launchApp(lc.meta)));
+        cell.setOnClickListener(v -> pressThen(art, 1.09f, () -> launchApp(lc.meta)));
         cell.setOnLongClickListener(v -> {
             showAppOptionsDialog(lc.meta);
             return true;
@@ -1146,7 +1297,9 @@ public class LauncherActivity extends Activity {
             for (ResolveInfo ri : pm.queryIntentActivities(mobIntent, 0)) {
                 ActivityInfo ai = ri.activityInfo;
                 if (ai == null || selfPkg.equals(ai.packageName) || !seen.add(ai.packageName)) continue;
-                mobMeta.add(new AppMeta(ai.packageName, ai.name, safeLabel(ri, pm), false));
+                AppMeta m = new AppMeta(ai.packageName, ai.name, safeLabel(ri, pm), false);
+                if (PROMOTE_TO_TV_ROW.contains(ai.packageName)) tvMeta.add(m);
+                else mobMeta.add(m);
             }
             sortApps(tvMeta, pinned);
             sortApps(mobMeta, pinned);
@@ -1154,9 +1307,8 @@ public class LauncherActivity extends Activity {
             final List<AppMeta> all = new ArrayList<>(tvMeta);
             all.addAll(mobMeta);
 
-            // Exact 1:1 crisp screen-pixel dimensions in dithered RGB_565 (65% less RAM than 400x225 ARGB_8888,
-            // while still loading XXXHIGH 640 dpi source artwork for razor sharpness).
-            int tvW = 336, tvH = 189;
+            // Exact 1:1 crisp screen-pixel dimensions matching 5-across stock TV card geometry (208x117 dp @ 1.5x).
+            int tvW = 312, tvH = 176;
             int mW = 270, mH = 152;
             final List<LoadedCard> tvCards = new ArrayList<>();
             for (AppMeta m : tvMeta) {
@@ -1201,7 +1353,7 @@ public class LauncherActivity extends Activity {
 
         for (LoadedCard lc : tvCards) {
             if (lc.bmp != null) cardBitmaps.add(lc.bmp);
-            rows[ROW_TV].addView(makeAppCell(lc, ROW_TV, 224, 126));
+            rows[ROW_TV].addView(makeAppCell(lc, ROW_TV, 208, 117));
         }
         for (LoadedCard lc : mobCards) {
             if (lc.bmp != null) cardBitmaps.add(lc.bmp);
@@ -1244,7 +1396,7 @@ public class LauncherActivity extends Activity {
         }
     }
 
-    /** Crisp 32-bit ARGB_8888 banner loaded at max density with bilinear filtering. */
+    /** Crisp native full-bleed banner loaded at max density with pure, un-washed colors. */
     private Bitmap renderBanner(PackageManager pm, AppMeta meta, int w, int h) {
         Drawable d = null;
         try {
@@ -1253,26 +1405,46 @@ public class LauncherActivity extends Activity {
             d = loadHiResDrawable(pm, ai, banId);
             if (d == null) d = ai.loadBanner(pm);
             if (d == null) d = pm.getApplicationBanner(ai.applicationInfo);
-            if (d == null) return renderIconTile(pm, meta, w, h);
+            if (d == null) {
+                if ("com.netflix.mediaclient".equals(meta.pkg)) {
+                    return renderCenteredBrandBanner(pm, meta, w, h, Color.BLACK);
+                }
+                return renderIconTile(pm, meta, w, h);
+            }
         } catch (Exception ignored) { }
         if (d == null) return null;
         if (d.getIntrinsicWidth() > 0 && d.getIntrinsicHeight() > 0
                 && d.getIntrinsicWidth() < d.getIntrinsicHeight() * 1.25f) {
+            if ("com.netflix.mediaclient".equals(meta.pkg)) {
+                return renderCenteredBrandBanner(pm, meta, w, h, Color.BLACK);
+            }
             return renderIconTile(pm, meta, w, h);
         }
         try {
             Bitmap bmp = Bitmap.createBitmap(w, h, Bitmap.Config.RGB_565);
             Canvas c = new Canvas(bmp);
-            c.drawColor(Color.parseColor("#11151E"));
+            c.drawColor(Color.parseColor("#0D1017"));
             drawDrawableCrisp(c, d, 0, 0, w, h);
-            // Subtle Apple TV top specular glass gloss
-            Paint gloss = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.DITHER_FLAG);
-            gloss.setShader(new LinearGradient(0, 0, 0, h * 0.42f,
-                    Color.argb(30, 255, 255, 255), Color.argb(0, 255, 255, 255), Shader.TileMode.CLAMP));
-            c.drawRect(0, 0, w, h * 0.42f, gloss);
             return bmp;
         } catch (Throwable t) {
             return null;
+        }
+    }
+
+    /** Signature pure-color centered brand banner (e.g. Netflix N on pure black, matching stock TV cards). */
+    private Bitmap renderCenteredBrandBanner(PackageManager pm, AppMeta meta, int w, int h, int bgColor) {
+        try {
+            Drawable icon = loadHiResIcon(pm, meta);
+            if (icon == null) return renderIconTile(pm, meta, w, h);
+            Bitmap bmp = Bitmap.createBitmap(w, h, Bitmap.Config.RGB_565);
+            Canvas c = new Canvas(bmp);
+            c.drawColor(bgColor);
+            int sz = Math.round(h * 0.78f);
+            int l = (w - sz) / 2, t = (h - sz) / 2;
+            drawDrawableCrisp(c, icon, l, t, l + sz, t + sz);
+            return bmp;
+        } catch (Throwable t) {
+            return renderIconTile(pm, meta, w, h);
         }
     }
 
