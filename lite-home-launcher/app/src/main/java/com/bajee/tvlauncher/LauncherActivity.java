@@ -10,6 +10,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.SharedPreferences;
+import android.database.ContentObserver;
 import android.content.pm.ActivityInfo;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
@@ -196,6 +197,22 @@ public class LauncherActivity extends Activity {
         }
     };
 
+    private ContentObserver a11yObserver;
+
+    /** Self-heals CH+/CH- BrightnessKeyService if the TV firmware resets enabled_accessibility_services on wake/boot. */
+    private void ensureBrightnessServiceEnabled() {
+        try {
+            String target = getPackageName() + "/.BrightnessKeyService";
+            String cur = Settings.Secure.getString(getContentResolver(), Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES);
+            if (cur != null && (cur.contains(target) || cur.contains(getPackageName() + "/" + getPackageName() + ".BrightnessKeyService"))) {
+                return;
+            }
+            String next = (cur == null || cur.trim().isEmpty()) ? target : (cur.trim() + ":" + target);
+            Settings.Secure.putString(getContentResolver(), Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES, next);
+            Settings.Secure.putInt(getContentResolver(), Settings.Secure.ACCESSIBILITY_ENABLED, 1);
+        } catch (Throwable ignored) { }
+    }
+
     private final BroadcastReceiver pkgReceiver = new BroadcastReceiver() {
         @Override
         public void onReceive(Context context, Intent intent) {
@@ -326,6 +343,18 @@ public class LauncherActivity extends Activity {
         receiversRegistered = true;
 
         refreshUsbState(false);
+        ensureBrightnessServiceEnabled();
+        try {
+            a11yObserver = new ContentObserver(handler) {
+                @Override
+                public void onChange(boolean selfChange) {
+                    handler.postDelayed(() -> ensureBrightnessServiceEnabled(), 300L);
+                }
+            };
+            getContentResolver().registerContentObserver(
+                    Settings.Secure.getUriFor(Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES),
+                    false, a11yObserver);
+        } catch (Throwable ignored) { }
     }
 
     @Override
@@ -350,6 +379,7 @@ public class LauncherActivity extends Activity {
         super.onResume();
         hideSystemBars();
         refreshUsbState(false);
+        ensureBrightnessServiceEnabled();
         handler.removeCallbacks(ticker);
         handler.post(ticker);
         maybeRefreshNet();
@@ -378,6 +408,10 @@ public class LauncherActivity extends Activity {
         handler.removeCallbacksAndMessages(null);
         releaseWallpaper();
         releaseCards();
+        if (a11yObserver != null) {
+            try { getContentResolver().unregisterContentObserver(a11yObserver); } catch (Exception ignored) { }
+            a11yObserver = null;
+        }
         if (receiversRegistered) {
             try { unregisterReceiver(pkgReceiver); } catch (Exception ignored) { }
             try { unregisterReceiver(netReceiver); } catch (Exception ignored) { }
