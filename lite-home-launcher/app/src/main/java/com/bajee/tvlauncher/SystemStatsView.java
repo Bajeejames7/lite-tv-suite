@@ -6,7 +6,11 @@ import android.graphics.Color;
 import android.graphics.Paint;
 import android.graphics.RectF;
 import android.graphics.Typeface;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.net.TrafficStats;
+import android.os.Build;
 import android.os.Environment;
 import android.os.StatFs;
 import android.os.SystemClock;
@@ -24,18 +28,23 @@ public final class SystemStatsView extends View {
 
     private final float d;
     private final Paint cardPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-    private final Paint sheenPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint borderPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint dividerPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint dotPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint trackPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint arcPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint titlePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint memSubPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint subPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint pctPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint lblPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-    private final Paint footPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint netLblPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint dlPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint ulPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
 
     private final RectF cardRect = new RectF();
     private final RectF ringRect = new RectF();
+    private final ConnectivityManager connMgr;
 
     private int ramPct = 0;
     private int swapPct = 0;
@@ -43,8 +52,11 @@ public final class SystemStatsView extends View {
     private long ramUsedMb = 0;
     private long ramTotalMb = 0;
     private String uptimeStr = "up 0m";
-    private String netStr = "\u2193 0.0 KB/s   \u2191 0.0 KB/s";
+    private String dlStr = "\u2193 0.0 KB/s";
+    private String ulStr = "\u2191 0.0 KB/s";
     private String ramFootStr = "";
+    private boolean netOnline = true;
+    private String netLabel = "Internet";
 
     private long lastRx = -1L;
     private long lastTx = -1L;
@@ -53,43 +65,61 @@ public final class SystemStatsView extends View {
     public SystemStatsView(Context ctx) {
         super(ctx);
         d = ctx.getResources().getDisplayMetrics().density;
+        connMgr = (ConnectivityManager) ctx.getSystemService(Context.CONNECTIVITY_SERVICE);
 
-        cardPaint.setColor(Color.parseColor("#CC0A0F18"));
+        cardPaint.setColor(Color.parseColor("#C20B101C"));
         cardPaint.setStyle(Paint.Style.FILL);
 
-        sheenPaint.setStyle(Paint.Style.FILL);
-
-        borderPaint.setColor(Color.parseColor("#47FFFFFF"));
+        borderPaint.setColor(Color.parseColor("#54FFFFFF"));
         borderPaint.setStyle(Paint.Style.STROKE);
         borderPaint.setStrokeWidth(1.2f * d);
 
+        dividerPaint.setColor(Color.parseColor("#2BFFFFFF"));
+        dividerPaint.setStrokeWidth(1f * d);
+
+        dotPaint.setStyle(Paint.Style.FILL);
+
         trackPaint.setColor(Color.parseColor("#38FFFFFF"));
         trackPaint.setStyle(Paint.Style.STROKE);
-        trackPaint.setStrokeWidth(4.5f * d);
+        trackPaint.setStrokeWidth(4.0f * d);
 
         arcPaint.setStyle(Paint.Style.STROKE);
-        arcPaint.setStrokeWidth(4.5f * d);
+        arcPaint.setStrokeWidth(4.0f * d);
         arcPaint.setStrokeCap(Paint.Cap.ROUND);
 
         titlePaint.setColor(Color.WHITE);
-        titlePaint.setTextSize(13f * d);
+        titlePaint.setTextSize(12.5f * d);
         titlePaint.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
 
+        memSubPaint.setColor(Color.parseColor("#9EB4D1"));
+        memSubPaint.setTextSize(10f * d);
+
         subPaint.setColor(Color.parseColor("#CCDAE8"));
-        subPaint.setTextSize(11.5f * d);
+        subPaint.setTextSize(11f * d);
         subPaint.setTextAlign(Paint.Align.RIGHT);
 
         pctPaint.setColor(Color.WHITE);
-        pctPaint.setTextSize(12.5f * d);
+        pctPaint.setTextSize(11.5f * d);
         pctPaint.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
         pctPaint.setTextAlign(Paint.Align.CENTER);
 
         lblPaint.setColor(Color.parseColor("#D4E0F0"));
-        lblPaint.setTextSize(10.5f * d);
+        lblPaint.setTextSize(10f * d);
         lblPaint.setTextAlign(Paint.Align.CENTER);
 
-        footPaint.setColor(Color.parseColor("#DCE6F5"));
-        footPaint.setTextSize(10.5f * d);
+        netLblPaint.setColor(Color.parseColor("#F0F6FF"));
+        netLblPaint.setTextSize(11f * d);
+        netLblPaint.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+
+        dlPaint.setColor(Color.parseColor("#6CF2C2"));
+        dlPaint.setTextSize(10.5f * d);
+        dlPaint.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        dlPaint.setTextAlign(Paint.Align.RIGHT);
+
+        ulPaint.setColor(Color.parseColor("#E8B838"));
+        ulPaint.setTextSize(10.5f * d);
+        ulPaint.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        ulPaint.setTextAlign(Paint.Align.RIGHT);
 
         refreshStats();
     }
@@ -141,7 +171,18 @@ public final class SystemStatsView extends View {
         long rem = mins % 60L;
         uptimeStr = hrs > 0 ? ("up " + hrs + "h " + rem + "m") : ("up " + rem + "m");
 
-        // 4. Live Network KB/s
+        // 4. Live Internet status + Downlink / Uplink speeds
+        boolean online = false;
+        try {
+            if (connMgr != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                Network active = connMgr.getActiveNetwork();
+                NetworkCapabilities nc = (active != null) ? connMgr.getNetworkCapabilities(active) : null;
+                online = (nc != null) && nc.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET);
+            }
+        } catch (Throwable ignored) { }
+        netOnline = online;
+        netLabel = online ? "Internet" : "Offline";
+
         long now = SystemClock.uptimeMillis();
         long rx = TrafficStats.getTotalRxBytes();
         long tx = TrafficStats.getTotalTxBytes();
@@ -149,7 +190,8 @@ public final class SystemStatsView extends View {
             double dt = (now - lastSampleMs) / 1000.0;
             double downKbs = Math.max(0, (rx - lastRx) / 1024.0 / dt);
             double upKbs = Math.max(0, (tx - lastTx) / 1024.0 / dt);
-            netStr = "\u2193 " + fmtRate(downKbs) + "   \u2191 " + fmtRate(upKbs);
+            dlStr = "\u2193 " + fmtRate(downKbs);
+            ulStr = "\u2191 " + fmtRate(upKbs);
         }
         lastRx = rx;
         lastTx = tx;
@@ -178,41 +220,46 @@ public final class SystemStatsView extends View {
         if (w <= 0 || h <= 0) return;
 
         float pad = 1f * d;
-        float rad = 16f * d;
+        float rad = 18f * d;
         cardRect.set(pad, pad, w - pad, h - pad);
+        cardPaint.setColor(Color.parseColor("#C20B101C"));
         c.drawRoundRect(cardRect, rad, rad, cardPaint);
-        if (sheenPaint.getShader() == null) {
-            sheenPaint.setShader(new android.graphics.LinearGradient(
-                    0f, 0f, 0f, h * 0.45f,
-                    Color.argb(26, 255, 255, 255), Color.argb(0, 255, 255, 255),
-                    android.graphics.Shader.TileMode.CLAMP));
-        }
-        c.drawRoundRect(cardRect, rad, rad, sheenPaint);
+        borderPaint.setColor(Color.parseColor("#54FFFFFF"));
         c.drawRoundRect(cardRect, rad, rad, borderPaint);
 
-        // Header
+        // Header: System · RAM MB   |   uptime
         float hx = 14f * d;
-        float hy = 20f * d;
+        float hy = 17.5f * d;
         c.drawText("System", hx, hy, titlePaint);
+        if (!ramFootStr.isEmpty()) {
+            c.drawText("\u00B7  " + ramFootStr, hx + 49f * d, hy - 0.5f * d, memSubPaint);
+        }
         c.drawText(uptimeStr, w - hx, hy, subPaint);
 
-        // 3 Circular Gauges: RAM (lavender), Swap (sky blue), Disk (amber)
-        float cy = 58f * d;
-        float r = 21f * d;
-        float c1 = w * 0.21f;
+        // 3 Circular Gauges: RAM (emerald/coral), Swap (sky blue), Disk (amber)
+        float cy = 46f * d;
+        float r = 17f * d;
+        float c1 = w * 0.20f;
         float c2 = w * 0.50f;
-        float c3 = w * 0.79f;
+        float c3 = w * 0.80f;
 
         drawGauge(c, c1, cy, r, ramPct, ramPct >= 78 ? Color.parseColor("#FF7A6B") : Color.parseColor("#6CF2C2"), "RAM");
         drawGauge(c, c2, cy, r, swapPct, Color.parseColor("#79B8FF"), "Swap");
         drawGauge(c, c3, cy, r, diskPct, Color.parseColor("#FFC66B"), "Disk");
 
-        // Footer
-        float fy = h - 11f * d;
-        footPaint.setTextAlign(Paint.Align.LEFT);
-        c.drawText(netStr, hx, fy, footPaint);
-        footPaint.setTextAlign(Paint.Align.RIGHT);
-        c.drawText(ramFootStr, w - hx, fy, footPaint);
+        // Crisp divider separating the dedicated Internet uplink/downlink section
+        float divY = h - 27f * d;
+        c.drawLine(hx, divY, w - hx, divY, dividerPaint);
+
+        // Dedicated Internet section: [dot] Internet    ↓ Downlink   ↑ Uplink
+        float iy = h - 9.5f * d;
+        dotPaint.setColor(netOnline ? Color.parseColor("#34E89E") : Color.parseColor("#FF6B6B"));
+        c.drawCircle(hx + 3.5f * d, iy - 3.6f * d, 3.2f * d, dotPaint);
+        c.drawText(netLabel, hx + 11f * d, iy, netLblPaint);
+
+        c.drawText(ulStr, w - hx, iy, ulPaint);
+        float ulW = ulPaint.measureText(ulStr);
+        c.drawText(dlStr, w - hx - ulW - 12f * d, iy, dlPaint);
     }
 
     private void drawGauge(Canvas c, float cx, float cy, float r, int pct, int color, String label) {
@@ -222,7 +269,7 @@ public final class SystemStatsView extends View {
         float sweep = Math.max(4f, pct * 3.6f);
         c.drawArc(ringRect, -90f, sweep, false, arcPaint);
 
-        c.drawText(pct + "%", cx, cy + 4.5f * d, pctPaint);
-        c.drawText(label, cx, cy + r + 15f * d, lblPaint);
+        c.drawText(pct + "%", cx, cy + 4.0f * d, pctPaint);
+        c.drawText(label, cx, cy + r + 12.5f * d, lblPaint);
     }
 }

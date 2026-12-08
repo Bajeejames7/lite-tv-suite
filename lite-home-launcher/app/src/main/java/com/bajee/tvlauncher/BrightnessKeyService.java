@@ -1,42 +1,65 @@
 package com.bajee.tvlauncher;
 
 import android.accessibilityservice.AccessibilityService;
+import android.content.BroadcastReceiver;
+import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
+import android.content.pm.ResolveInfo;
 import android.graphics.Color;
 import android.graphics.PixelFormat;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.LayerDrawable;
+import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowManager;
 import android.view.accessibility.AccessibilityEvent;
+import android.view.animation.Interpolator;
+import android.view.animation.PathInterpolator;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
 /**
- * Global CH+ / CH- screen brightness controller (works across Home and every TV app).
- * - CH+ (KEYCODE_CHANNEL_UP): brightens in 5% steps up to 100% (dimmer removed at 100%).
- * - CH- (KEYCODE_CHANNEL_DOWN): dims smoothly down to 15% (never blacks out the screen).
- * - Displays a sleek frosted obsidian brightness OSD pill while adjusting.
+ * Global CH+ / CH- Apple TV Liquid Glass screen brightness controller.
+ *
+ * - Leaves TV hardware VOL+/VOL-/MUTE untouched so Cultraview/HiDPT native volume works cleanly.
+ * - CH+ / CH- smoothly adjusts screen brightness (15%-100% in 5% steps) across all apps.
+ * - Syncs live with LauncherActivity's Control Center Brightness slider via static hook.
  */
 public class BrightnessKeyService extends AccessibilityService {
 
-    private static final String PREFS = "lite_brightness_prefs";
-    private static final String KEY_LEVEL = "brightness_pct";
-    private static final int MIN_LEVEL = 15;
-    private static final int MAX_LEVEL = 100;
-    private static final int STEP = 5;
+    public static final String PREFS = "lite_brightness_prefs";
+    public static final String KEY_LEVEL = "brightness_pct";
+    public static final int MIN_LEVEL = 15;
+    public static final int MAX_LEVEL = 100;
+    public static final int STEP = 5;
     private static final float MAX_DIM_ALPHA = 0.85f;
+
+    private static volatile BrightnessKeyService instance;
+    private static volatile boolean launcherResumed = false;
+
+    private static final long BOOT_GUARD_WINDOW_MS = 120_000L;
+    private static final String STOCK_LAUNCHER_PKG = "com.zeasn.launcher.ru";
+    private static final String ACTION_PREVIEW_PODS = "com.bajee.tvlauncher.PREVIEW_PODS";
+    private static final Interpolator APPLE_SPRING = new PathInterpolator(0.16f, 1f, 0.3f, 1f);
 
     private final Handler handler = new Handler(Looper.getMainLooper());
     private WindowManager wm;
     private SharedPreferences prefs;
+
+    private int bootRedirects = 0;
+    private long lastBootRedirectAt = 0L;
 
     private View dimView;
     private boolean dimAttached = false;
@@ -46,12 +69,39 @@ public class BrightnessKeyService extends AccessibilityService {
     private TextView osdPct;
     private boolean osdAttached = false;
 
+    // Apple tvOS AirPods proximity pop-up overlay
+    private AirPodsMonitor airPodsMonitor;
+    private FrameLayout podRoot;
+    private AirPodsPopupView podCardView;
+    private boolean podAttached = false;
+    private boolean podVisible = false;
+    private boolean podActionable = false;
+    private boolean previewReceiverRegistered = false;
+
+    private final BroadcastReceiver previewReceiver = new BroadcastReceiver() {
+        @Override
+        public void onReceive(Context context, Intent intent) {
+            AirPodsMonitor.PodState s = new AirPodsMonitor.PodState();
+            s.model = "AirPods Pro 2";
+            s.leftPct = 40;
+            s.rightPct = 100;
+            s.casePct = 90;
+            s.leftCharging = true;
+            s.rightCharging = true;
+            s.caseCharging = true;
+            s.connected = false;
+            showPodCard(s, true, 7000L);
+        }
+    };
+
     private int level = MAX_LEVEL;
     private float density = 1f;
 
+    private final Runnable hidePodPopup = () -> hidePodCard();
+
     private final Runnable hideOsd = () -> {
         if (osdRoot != null) {
-            osdRoot.animate().alpha(0f).setDuration(220L)
+            osdRoot.animate().alpha(0f).scaleX(0.96f).scaleY(0.96f).setDuration(220L)
                     .withEndAction(() -> {
                         if (osdRoot != null && osdRoot.getAlpha() == 0f) {
                             osdRoot.setVisibility(View.GONE);
@@ -60,19 +110,117 @@ public class BrightnessKeyService extends AccessibilityService {
         }
     };
 
+    public static void setLauncherResumed(boolean resumed) {
+        launcherResumed = resumed;
+    }
+
+    public static int getCurrentLevel(Context ctx) {
+        BrightnessKeyService svc = instance;
+        if (svc != null) return svc.level;
+        if (ctx != null) {
+            return clamp(ctx.getSharedPreferences(PREFS, MODE_PRIVATE).getInt(KEY_LEVEL, MAX_LEVEL));
+        }
+        return MAX_LEVEL;
+    }
+
+    public static void applyExternalBrightness(Context ctx, int pct) {
+        int clamped = clamp(pct);
+        if (ctx != null) {
+            ctx.getSharedPreferences(PREFS, MODE_PRIVATE).edit().putInt(KEY_LEVEL, clamped).apply();
+        }
+        BrightnessKeyService svc = instance;
+        if (svc != null) {
+            svc.handler.post(() -> {
+                svc.level = clamped;
+                svc.applyDim();
+            });
+        }
+    }
+
     @Override
     protected void onServiceConnected() {
         super.onServiceConnected();
+        instance = this;
         wm = (WindowManager) getSystemService(WINDOW_SERVICE);
         prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
         density = getResources().getDisplayMetrics().density;
         level = clamp(prefs.getInt(KEY_LEVEL, MAX_LEVEL));
         applyDim();
+
+        // Start ultra-lightweight BLE proximity monitor for AirPods / clone pop-up
+        airPodsMonitor = new AirPodsMonitor(this, new AirPodsMonitor.Listener() {
+            @Override
+            public void onPodPopupTriggered(AirPodsMonitor.PodState state) {
+                showPodCard(state, !state.connected, state.connected ? 4200L : 9000L);
+            }
+
+            @Override
+            public void onPodStateUpdated(AirPodsMonitor.PodState state) {
+                if (podVisible && podCardView != null) podCardView.bind(state, podActionable);
+            }
+
+            @Override
+            public void onPodConnected(AirPodsMonitor.PodState state) {
+                showPodCard(state, false, 4200L);
+            }
+
+            @Override
+            public void onPodDisconnected() {
+                // Keep quiet on disconnect
+            }
+        });
+        airPodsMonitor.start();
+
+        if (!previewReceiverRegistered) {
+            try {
+                IntentFilter pf = new IntentFilter(ACTION_PREVIEW_PODS);
+                if (Build.VERSION.SDK_INT >= 33) registerReceiver(previewReceiver, pf, Context.RECEIVER_EXPORTED);
+                else registerReceiver(previewReceiver, pf);
+                previewReceiverRegistered = true;
+            } catch (Throwable ignored) { }
+        }
+
+        // Safe cold-boot guard: if TV firmware pops stock itel/Zeasn on top after power-on,
+        // press Home once so the user's chosen default launcher stays in front (zero system mods).
+        if (SystemClock.elapsedRealtime() < BOOT_GUARD_WINDOW_MS) {
+            handler.postDelayed(() -> {
+                if (!launcherResumed && SystemClock.elapsedRealtime() < BOOT_GUARD_WINDOW_MS && isSelfDefaultHome()) {
+                    triggerBootHomeReturn();
+                }
+            }, 6000L);
+        }
     }
 
     @Override
     public void onAccessibilityEvent(AccessibilityEvent event) {
-        // Key-only service; no window traversal overhead.
+        if (event == null || event.getEventType() != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) return;
+        // Only active during the cold-boot window; zero overhead afterwards and never traps manual launches.
+        if (SystemClock.elapsedRealtime() >= BOOT_GUARD_WINDOW_MS || bootRedirects >= 3) return;
+        CharSequence pkg = event.getPackageName();
+        if (pkg != null && STOCK_LAUNCHER_PKG.contentEquals(pkg) && isSelfDefaultHome()) {
+            triggerBootHomeReturn();
+        }
+    }
+
+    private void triggerBootHomeReturn() {
+        long now = SystemClock.uptimeMillis();
+        if (now - lastBootRedirectAt < 1000L || bootRedirects >= 3) return;
+        lastBootRedirectAt = now;
+        bootRedirects++;
+        try {
+            performGlobalAction(GLOBAL_ACTION_HOME);
+        } catch (Throwable ignored) { }
+    }
+
+    private boolean isSelfDefaultHome() {
+        try {
+            Intent home = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME);
+            ResolveInfo ri = getPackageManager().resolveActivity(home, PackageManager.MATCH_DEFAULT_ONLY);
+            return ri != null && ri.activityInfo != null
+                    && getPackageName().equals(ri.activityInfo.packageName);
+        } catch (Throwable ignored) {
+            return false;
+        }
     }
 
     @Override
@@ -82,6 +230,21 @@ public class BrightnessKeyService extends AccessibilityService {
     @Override
     protected boolean onKeyEvent(KeyEvent event) {
         int code = event.getKeyCode();
+        // While the AirPods "Connect" prompt is visible, OK connects and BACK dismisses cleanly
+        if (podVisible && podActionable) {
+            if (code == KeyEvent.KEYCODE_DPAD_CENTER || code == KeyEvent.KEYCODE_ENTER) {
+                if (event.getAction() == KeyEvent.ACTION_DOWN) {
+                    handlePodConnectPress();
+                }
+                return true;
+            }
+            if (code == KeyEvent.KEYCODE_BACK) {
+                if (event.getAction() == KeyEvent.ACTION_DOWN) {
+                    hidePodCard();
+                }
+                return true;
+            }
+        }
         if (code != KeyEvent.KEYCODE_CHANNEL_UP && code != KeyEvent.KEYCODE_CHANNEL_DOWN) {
             return false;
         }
@@ -89,7 +252,6 @@ public class BrightnessKeyService extends AccessibilityService {
             int delta = (code == KeyEvent.KEYCODE_CHANNEL_UP) ? STEP : -STEP;
             setLevel(level + delta);
         }
-        // Consume both DOWN and UP so underlying apps don't react to CH+/CH-.
         return true;
     }
 
@@ -107,6 +269,7 @@ public class BrightnessKeyService extends AccessibilityService {
             return;
         }
         ensureDimView();
+        if (dimView == null) return;
         float dimAlpha = ((MAX_LEVEL - level) / (float) (MAX_LEVEL - MIN_LEVEL)) * MAX_DIM_ALPHA;
         int alphaByte = Math.max(0, Math.min(220, Math.round(dimAlpha * 255f)));
         dimView.setBackgroundColor(Color.argb(alphaByte, 0, 0, 0));
@@ -139,22 +302,31 @@ public class BrightnessKeyService extends AccessibilityService {
         LinearLayout pill = new LinearLayout(this);
         pill.setOrientation(LinearLayout.HORIZONTAL);
         pill.setGravity(Gravity.CENTER_VERTICAL);
-        GradientDrawable bg = new GradientDrawable();
-        bg.setColor(Color.parseColor("#E60A0F18"));
-        bg.setCornerRadius(dp(24));
-        bg.setStroke(dp(1), Color.parseColor("#4DFFFFFF"));
-        pill.setBackground(bg);
-        pill.setPadding(dp(18), dp(12), dp(20), dp(12));
+
+        GradientDrawable base = new GradientDrawable();
+        base.setColor(Color.parseColor("#D60B101C"));
+        base.setCornerRadius(dp(26));
+        base.setStroke(dp(1), Color.parseColor("#6BFFFFFF"));
+
+        GradientDrawable sheen = new GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[]{Color.parseColor("#3DFFFFFF"), Color.parseColor("#08FFFFFF"), Color.parseColor("#18FFFFFF")});
+        sheen.setCornerRadius(dp(26));
+
+        pill.setBackground(new LayerDrawable(new android.graphics.drawable.Drawable[]{base, sheen}));
+        pill.setElevation(dp(14));
+        pill.setPadding(dp(20), dp(13), dp(22), dp(13));
 
         ImageView icon = new ImageView(this);
         icon.setImageResource(R.drawable.ic_wx_sun);
+        icon.setScaleType(ImageView.ScaleType.FIT_CENTER);
         LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(dp(22), dp(22));
         ilp.rightMargin = dp(12);
         pill.addView(icon, ilp);
 
         TextView title = new TextView(this);
         title.setText("Brightness");
-        title.setTextColor(Color.parseColor("#E6FFFFFF"));
+        title.setTextColor(Color.parseColor("#F0FFFFFF"));
         title.setTextSize(14f);
         title.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
         LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(
@@ -162,31 +334,32 @@ public class BrightnessKeyService extends AccessibilityService {
         tlp.rightMargin = dp(14);
         pill.addView(title, tlp);
 
-        int barW = dp(176);
-        int barH = dp(7);
+        int barW = dp(192);
+        int barH = dp(10);
         FrameLayout track = new FrameLayout(this);
         GradientDrawable trackBg = new GradientDrawable();
-        trackBg.setColor(Color.parseColor("#38FFFFFF"));
-        trackBg.setCornerRadius(dp(4));
+        trackBg.setColor(Color.parseColor("#33FFFFFF"));
+        trackBg.setCornerRadius(dp(5));
+        trackBg.setStroke(1, Color.parseColor("#24FFFFFF"));
         track.setBackground(trackBg);
 
         osdFill = new View(this);
         GradientDrawable fillBg = new GradientDrawable(
                 GradientDrawable.Orientation.LEFT_RIGHT,
-                new int[]{Color.parseColor("#6CF2C2"), Color.parseColor("#FFD76A")});
-        fillBg.setCornerRadius(dp(4));
+                new int[]{Color.parseColor("#E6FFFFFF"), Color.parseColor("#FAFFFFFF")});
+        fillBg.setCornerRadius(dp(5));
         osdFill.setBackground(fillBg);
         track.addView(osdFill, new FrameLayout.LayoutParams(barW, barH));
 
         LinearLayout.LayoutParams barLp = new LinearLayout.LayoutParams(barW, barH);
-        barLp.rightMargin = dp(12);
+        barLp.rightMargin = dp(14);
         pill.addView(track, barLp);
 
         osdPct = new TextView(this);
         osdPct.setTextColor(Color.WHITE);
         osdPct.setTextSize(14f);
         osdPct.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
-        osdPct.setMinWidth(dp(42));
+        osdPct.setMinWidth(dp(44));
         osdPct.setGravity(Gravity.END);
         pill.addView(osdPct, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
@@ -194,6 +367,8 @@ public class BrightnessKeyService extends AccessibilityService {
         osdRoot.addView(pill, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         osdRoot.setAlpha(0f);
+        osdRoot.setScaleX(0.96f);
+        osdRoot.setScaleY(0.96f);
         osdRoot.setVisibility(View.GONE);
 
         WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
@@ -205,7 +380,7 @@ public class BrightnessKeyService extends AccessibilityService {
                         | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
                 PixelFormat.TRANSLUCENT);
         lp.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
-        lp.y = dp(32);
+        lp.y = dp(30);
         try {
             wm.addView(osdRoot, lp);
             osdAttached = true;
@@ -217,8 +392,8 @@ public class BrightnessKeyService extends AccessibilityService {
         ensureOsdView();
         if (osdRoot == null) return;
         osdPct.setText(level + "%");
-        int barW = dp(176);
-        int fillW = Math.max(dp(8), Math.round(barW * (level / 100f)));
+        int barW = dp(192);
+        int fillW = Math.max(dp(10), Math.round(barW * (level / 100f)));
         ViewGroup.LayoutParams flp = osdFill.getLayoutParams();
         flp.width = fillW;
         osdFill.setLayoutParams(flp);
@@ -226,12 +401,101 @@ public class BrightnessKeyService extends AccessibilityService {
         handler.removeCallbacks(hideOsd);
         osdRoot.animate().cancel();
         osdRoot.setVisibility(View.VISIBLE);
-        osdRoot.animate().alpha(1f).setDuration(120L).start();
-        handler.postDelayed(hideOsd, 1600L);
+        osdRoot.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(130L).start();
+        handler.postDelayed(hideOsd, 1650L);
+    }
+
+    // =====================================================================================
+    // Apple tvOS / iOS Studio-Lit Floating Glass AirPods Pop-up Card
+    // =====================================================================================
+
+    private void ensurePodView() {
+        if (podAttached && podRoot != null) return;
+        podRoot = new FrameLayout(this);
+        podCardView = new AirPodsPopupView(this);
+        podRoot.addView(podCardView, new FrameLayout.LayoutParams(dp(344), ViewGroup.LayoutParams.WRAP_CONTENT));
+        podRoot.setAlpha(0f);
+        podRoot.setScaleX(0.94f);
+        podRoot.setScaleY(0.94f);
+        podRoot.setTranslationY(dp(28));
+        podRoot.setVisibility(View.GONE);
+
+        WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
+                WindowManager.LayoutParams.WRAP_CONTENT,
+                WindowManager.LayoutParams.WRAP_CONTENT,
+                WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                        | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+                        | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                PixelFormat.TRANSLUCENT);
+        lp.gravity = Gravity.BOTTOM | Gravity.END;
+        lp.x = dp(32);
+        lp.y = dp(32);
+        try {
+            wm.addView(podRoot, lp);
+            podAttached = true;
+        } catch (Throwable ignored) { }
+    }
+
+    private void showPodCard(AirPodsMonitor.PodState state, boolean actionable, long durationMs) {
+        if (wm == null) return;
+        ensurePodView();
+        if (podRoot == null || podCardView == null) return;
+        podActionable = actionable;
+        podCardView.bind(state, actionable);
+
+        handler.removeCallbacks(hidePodPopup);
+        podRoot.animate().cancel();
+        podVisible = true;
+        podRoot.setVisibility(View.VISIBLE);
+        podRoot.animate()
+                .alpha(1f).scaleX(1f).scaleY(1f).translationY(0f)
+                .setDuration(260L).setInterpolator(APPLE_SPRING).start();
+        podCardView.startSubtleFloat();
+        handler.postDelayed(hidePodPopup, durationMs);
+    }
+
+    private void handlePodConnectPress() {
+        podActionable = false;
+        if (podCardView != null) podCardView.setConnectingState();
+        handler.removeCallbacks(hidePodPopup);
+        boolean direct = (airPodsMonitor != null) && airPodsMonitor.connectOrOpenPairing();
+        if (direct) {
+            handler.postDelayed(hidePodPopup, 5000L);
+        } else {
+            hidePodCard();
+        }
+    }
+
+    private void hidePodCard() {
+        podVisible = false;
+        podActionable = false;
+        handler.removeCallbacks(hidePodPopup);
+        if (podCardView != null) podCardView.stopSubtleFloat();
+        if (podRoot != null) {
+            podRoot.animate().cancel();
+            podRoot.animate()
+                    .alpha(0f).scaleX(0.95f).scaleY(0.95f).translationY(dp(24))
+                    .setDuration(200L)
+                    .withEndAction(() -> {
+                        if (!podVisible && podRoot != null) {
+                            podRoot.setVisibility(View.GONE);
+                        }
+                    }).start();
+        }
     }
 
     @Override
     public void onDestroy() {
+        if (instance == this) instance = null;
+        if (airPodsMonitor != null) {
+            airPodsMonitor.stop();
+            airPodsMonitor = null;
+        }
+        if (previewReceiverRegistered) {
+            try { unregisterReceiver(previewReceiver); } catch (Throwable ignored) { }
+            previewReceiverRegistered = false;
+        }
         handler.removeCallbacksAndMessages(null);
         if (wm != null) {
             if (dimAttached && dimView != null) {
@@ -241,6 +505,10 @@ public class BrightnessKeyService extends AccessibilityService {
             if (osdAttached && osdRoot != null) {
                 try { wm.removeView(osdRoot); } catch (Throwable ignored) { }
                 osdAttached = false;
+            }
+            if (podAttached && podRoot != null) {
+                try { wm.removeView(podRoot); } catch (Throwable ignored) { }
+                podAttached = false;
             }
         }
         super.onDestroy();

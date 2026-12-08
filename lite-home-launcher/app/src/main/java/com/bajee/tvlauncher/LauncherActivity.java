@@ -102,9 +102,9 @@ public class LauncherActivity extends Activity {
     private static final String KEY_WP_AUTO_MIN = "wp_auto_min";
     private static final String KEY_WP_LAST_SWAP = "wp_last_swap";
 
-    private static final long WEATHER_TTL_MS = 45L * 60L * 1000L;
+    private static final long WEATHER_TTL_MS = 15L * 60L * 1000L;
     private static final long BING_TTL_MS = 12L * 60L * 60L * 1000L;
-    private static final long NET_RETRY_MS = 10L * 60L * 1000L;
+    private static final long NET_RETRY_MS = 3L * 60L * 1000L;
 
     /** System/utility packages kept out of TV & Mobile rows (always reachable via Settings / All Apps). */
     private static final Set<String> AUTO_EXCLUDED_ROWS = new HashSet<>(Arrays.asList(
@@ -117,6 +117,7 @@ public class LauncherActivity extends Activity {
 
     /** TV streaming apps that may only declare CATEGORY_LAUNCHER on some TV builds; keep them in TV Apps. */
     private static final Set<String> PROMOTE_TO_TV_ROW = new HashSet<>(Arrays.asList(
+            "com.apple.atve.androidtv.appletv",
             "com.netflix.mediaclient",
             "com.amazon.amazonvideo.livingroom",
             "com.google.android.youtube.tv",
@@ -126,6 +127,7 @@ public class LauncherActivity extends Activity {
     ));
 
     private static final List<String> DEFAULT_ORDER = Arrays.asList(
+            "com.apple.atve.androidtv.appletv",
             "com.vidbox.tv",
             "com.community.mbox.tv",
             "org.smarttube.stable",
@@ -149,7 +151,7 @@ public class LauncherActivity extends Activity {
     private SharedPreferences prefs;
     private float density = 1f;
 
-    private ImageView wallpaperView, weatherIconView;
+    private ImageView wallpaperView, weatherIconView, greetingIconView;
     private Bitmap activeWallpaperBmp;
     private TextView greetingView, clockView, dateView, weatherView, quickHintView;
     private View weatherPill;
@@ -166,6 +168,7 @@ public class LauncherActivity extends Activity {
     private final View[] sections = new View[4];
     private final TextView[] titles = new TextView[4];
     private final int[] lastIndex = new int[4];
+    private final int[] rowFirstIdx = new int[4];
     private final float[] rowTargetX = new float[4];
     private int currentRow = ROW_TV;
     private long lastNavAt = 0L;
@@ -179,6 +182,8 @@ public class LauncherActivity extends Activity {
     private long lastWeatherReq = 0L, lastBingReq = 0L;
     private String pendingWallpaperTitle = null;
 
+    private boolean manualWeatherReq = false;
+
     private final Runnable ticker = new Runnable() {
         @Override
         public void run() {
@@ -186,6 +191,7 @@ public class LauncherActivity extends Activity {
             if (statsView != null) statsView.refreshStats();
             refreshUsbState(true);
             maybeAutoRotateWallpaper();
+            maybeRefreshNet();
             handler.postDelayed(this, 2000L);
         }
     };
@@ -226,7 +232,15 @@ public class LauncherActivity extends Activity {
             String what = intent.getStringExtra(NetService.EXTRA_WHAT);
             boolean ok = intent.getBooleanExtra(NetService.EXTRA_OK, false);
             if (NetService.WHAT_WEATHER.equals(what)) {
-                if (ok) { readWeatherFile(); updateClockAndGreeting(); }
+                if (ok) {
+                    readWeatherFile();
+                    lastClockText = "";
+                    updateClockAndGreeting();
+                    if (manualWeatherReq && !weatherText.isEmpty()) toast("Weather: " + weatherText);
+                } else if (manualWeatherReq) {
+                    toast("Couldn't update weather");
+                }
+                manualWeatherReq = false;
             } else if (NetService.WHAT_BING.equals(what)) {
                 if (advanceWallpaperAfterList) {
                     advanceWallpaperAfterList = false;
@@ -377,6 +391,7 @@ public class LauncherActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        BrightnessKeyService.setLauncherResumed(true);
         hideSystemBars();
         refreshUsbState(false);
         ensureBrightnessServiceEnabled();
@@ -388,6 +403,7 @@ public class LauncherActivity extends Activity {
     @Override
     protected void onPause() {
         super.onPause();
+        BrightnessKeyService.setLauncherResumed(false);
         handler.removeCallbacks(ticker);
     }
 
@@ -450,23 +466,32 @@ public class LauncherActivity extends Activity {
                 Color.parseColor("#4D04070D"), Color.parseColor("#CC04070D")}));
         root.addView(scrim, matchParent());
 
-        Track page = new Track(this, true);
-        content = new LinearLayout(this);
-        content.setOrientation(LinearLayout.VERTICAL);
-        content.setPadding(dp(56), dp(26), dp(56), dp(64));
-        content.setClipChildren(false);
-        content.setClipToPadding(false);
-        page.addView(content);
-        root.addView(page, matchParent());
+        // Fixed single-screen executive shell: top widgets stay 100% locked at top;
+        // all 3 sections fit cleanly in one glance on 1080p with zero vertical scroll.
+        LinearLayout shell = new LinearLayout(this);
+        shell.setOrientation(LinearLayout.VERTICAL);
+        shell.setPadding(dp(56), dp(20), dp(56), dp(14));
+        shell.setClipChildren(false);
+        shell.setClipToPadding(false);
 
         header = buildHeader();
-        content.addView(header, new LinearLayout.LayoutParams(
+        shell.addView(header, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         sections[ROW_QUICK] = header;
 
-        sections[ROW_TV] = buildSection(ROW_TV, "TV Apps", 22, dp(10));
-        sections[ROW_MOBILE] = buildSection(ROW_MOBILE, "Mobile Apps", 4, dp(10));
-        sections[ROW_SETTINGS] = buildSection(ROW_SETTINGS, "Settings", 6, dp(10));
+        Track page = new Track(this, true);
+        content = new LinearLayout(this);
+        content.setOrientation(LinearLayout.VERTICAL);
+        content.setClipChildren(false);
+        content.setClipToPadding(false);
+        page.addView(content);
+        shell.addView(page, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        root.addView(shell, matchParent());
+
+        sections[ROW_TV] = buildSection(ROW_TV, "TV Apps", 14, dp(2));
+        sections[ROW_MOBILE] = buildSection(ROW_MOBILE, "Mobile Apps", 4, dp(2));
+        sections[ROW_SETTINGS] = buildSection(ROW_SETTINGS, "Settings", 6, dp(6));
 
         buildSettingsTiles();
         setContentView(root);
@@ -480,22 +505,22 @@ public class LauncherActivity extends Activity {
         LinearLayout left = new LinearLayout(this);
         left.setOrientation(LinearLayout.VERTICAL);
 
-        // Executive dark frosted greeting pill — crisp & legible over any wallpaper
+        // Apple tvOS frosted greeting pill with dynamic time-of-day icon
         LinearLayout greetPill = new LinearLayout(this);
         greetPill.setOrientation(LinearLayout.HORIZONTAL);
         greetPill.setGravity(Gravity.CENTER_VERTICAL);
-        greetPill.setBackground(roundRect(Color.parseColor("#BD0A0F18"), 20, 1, Color.parseColor("#42FFFFFF")));
-        greetPill.setPadding(dp(12), dp(5), dp(14), dp(5));
+        greetPill.setBackground(fastGlassRect(20, Color.parseColor("#B50A0F1A"), Color.parseColor("#54FFFFFF")));
+        greetPill.setPadding(dp(11), dp(5), dp(14), dp(5));
 
-        View dot = new View(this);
-        dot.setBackground(pill(Color.parseColor("#6CF2C2"), 0, 0));
-        LinearLayout.LayoutParams dotLp = new LinearLayout.LayoutParams(dp(7), dp(7));
-        dotLp.rightMargin = dp(8);
-        greetPill.addView(dot, dotLp);
+        greetingIconView = new ImageView(this);
+        greetingIconView.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        LinearLayout.LayoutParams giLp = new LinearLayout.LayoutParams(dp(16), dp(16));
+        giLp.rightMargin = dp(7);
+        greetPill.addView(greetingIconView, giLp);
 
         greetingView = new TextView(this);
         greetingView.setTextColor(Color.parseColor("#F5F8FF"));
-        greetingView.setTextSize(14f);
+        greetingView.setTextSize(13.5f);
         greetingView.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
         greetingView.setLetterSpacing(0.02f);
         greetPill.addView(greetingView);
@@ -503,13 +528,13 @@ public class LauncherActivity extends Activity {
 
         clockView = new TextView(this);
         clockView.setTextColor(Color.WHITE);
-        clockView.setTextSize(70f);
+        clockView.setTextSize(62f);
         clockView.setTypeface(Typeface.create("sans-serif-light", Typeface.NORMAL));
         clockView.setIncludeFontPadding(false);
         clockView.setLetterSpacing(-0.02f);
         strongShadow(clockView);
         LinearLayout.LayoutParams clp = wrap();
-        clp.topMargin = dp(4);
+        clp.topMargin = dp(3);
         left.addView(clockView, clp);
 
         // Date + Dark Frosted Weather Pill with Dynamic Weather Icon
@@ -519,7 +544,7 @@ public class LauncherActivity extends Activity {
 
         dateView = new TextView(this);
         dateView.setTextColor(Color.parseColor("#F5F8FF"));
-        dateView.setTextSize(15f);
+        dateView.setTextSize(14.5f);
         dateView.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
         strongShadow(dateView);
         metaRow.addView(dateView, wrap());
@@ -527,12 +552,12 @@ public class LauncherActivity extends Activity {
         LinearLayout wxPill = new LinearLayout(this);
         wxPill.setOrientation(LinearLayout.HORIZONTAL);
         wxPill.setGravity(Gravity.CENTER_VERTICAL);
-        wxPill.setBackground(roundRect(Color.parseColor("#BD0A0F18"), 16, 1, Color.parseColor("#3DFFFFFF")));
+        wxPill.setBackground(fastGlassRect(16, Color.parseColor("#B50A0F1A"), Color.parseColor("#4DFFFFFF")));
         wxPill.setPadding(dp(10), dp(4), dp(12), dp(4));
 
         weatherIconView = new ImageView(this);
         weatherIconView.setScaleType(ImageView.ScaleType.FIT_CENTER);
-        LinearLayout.LayoutParams wiLp = new LinearLayout.LayoutParams(dp(19), dp(19));
+        LinearLayout.LayoutParams wiLp = new LinearLayout.LayoutParams(dp(18), dp(18));
         wiLp.rightMargin = dp(6);
         wxPill.addView(weatherIconView, wiLp);
 
@@ -548,7 +573,7 @@ public class LauncherActivity extends Activity {
         metaRow.addView(wxPill, wxLp);
 
         LinearLayout.LayoutParams dlp = wrap();
-        dlp.topMargin = dp(4);
+        dlp.topMargin = dp(3);
         left.addView(metaRow, dlp);
 
         top.addView(left, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
@@ -567,7 +592,7 @@ public class LauncherActivity extends Activity {
         quickHintView.setTextColor(Color.WHITE);
         quickHintView.setTextSize(12.5f);
         quickHintView.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
-        quickHintView.setBackground(roundRect(Color.parseColor("#CC0A0F18"), 14, 1, Color.parseColor("#38FFFFFF")));
+        quickHintView.setBackground(fastGlassRect(14, Color.parseColor("#C40A0F1A"), Color.parseColor("#4DFFFFFF")));
         quickHintView.setPadding(dp(10), dp(4), dp(10), dp(4));
         quickHintView.setAlpha(0f);
         LinearLayout.LayoutParams hlp = wrap();
@@ -587,11 +612,11 @@ public class LauncherActivity extends Activity {
         quickBarWrap.addView(quick, wrap());
 
         LinearLayout.LayoutParams qlp = wrap();
-        qlp.bottomMargin = dp(12);
+        qlp.bottomMargin = dp(9);
         right.addView(quickBarWrap, qlp);
 
         statsView = new SystemStatsView(this);
-        right.addView(statsView, new LinearLayout.LayoutParams(dp(282), dp(116)));
+        right.addView(statsView, new LinearLayout.LayoutParams(dp(312), dp(112)));
 
         top.addView(right, wrap());
         return top;
@@ -607,7 +632,7 @@ public class LauncherActivity extends Activity {
         t.setText(title);
         t.setTextColor(Color.WHITE);
         t.setAlpha(0.6f);
-        t.setTextSize(17f);
+        t.setTextSize(16.5f);
         t.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
         t.setLetterSpacing(0.02f);
         softShadow(t);
@@ -619,7 +644,7 @@ public class LauncherActivity extends Activity {
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setClipChildren(false);
         row.setClipToPadding(false);
-        row.setPadding(0, dp(16), dp(56), bottomPad);
+        row.setPadding(0, dp(12), 0, bottomPad);
         track.addView(row);
         rows[rowIdx] = row;
         sec.addView(track, new LinearLayout.LayoutParams(
@@ -753,7 +778,7 @@ public class LauncherActivity extends Activity {
         btn.setContentDescription(desc);
         btn.setFocusable(true);
         btn.setClickable(true);
-        final GradientDrawable idle = pill(Color.parseColor("#C20A0F18"), 1, Color.parseColor("#45FFFFFF"));
+        final Drawable idle = fastGlassOval(Color.parseColor("#B50B101C"), Color.parseColor("#54FFFFFF"));
         final GradientDrawable focused = pill(Color.parseColor("#FAFFFFFF"), 0, 0);
         btn.setBackground(idle);
         btn.setOutlineProvider(ViewOutlineProvider.BACKGROUND);
@@ -797,8 +822,8 @@ public class LauncherActivity extends Activity {
         tile.setGravity(Gravity.CENTER);
         tile.setFocusable(true);
         tile.setClickable(true);
-        final GradientDrawable idle = roundRect(Color.parseColor("#C20A0F18"), 16, 1, Color.parseColor("#3DFFFFFF"));
-        final GradientDrawable focused = roundRect(Color.parseColor("#FAFFFFFF"), 16, 0, 0);
+        final Drawable idle = fastGlassRect(18, Color.parseColor("#B50B101C"), Color.parseColor("#4DFFFFFF"));
+        final GradientDrawable focused = roundRect(Color.parseColor("#FAFFFFFF"), 18, 3, Color.parseColor("#E0A81E"));
         tile.setBackground(idle);
         tile.setOutlineProvider(ViewOutlineProvider.BACKGROUND);
 
@@ -816,7 +841,7 @@ public class LauncherActivity extends Activity {
         llp.topMargin = dp(8);
         tile.addView(label, llp);
 
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(134), dp(88));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(134), dp(80));
         lp.rightMargin = dp(20);
         tile.setLayoutParams(lp);
 
@@ -825,24 +850,40 @@ public class LauncherActivity extends Activity {
             if (f) icon.setColorFilter(Color.parseColor("#111318"), PorterDuff.Mode.SRC_IN);
             else icon.clearColorFilter();
             label.setTextColor(f ? Color.parseColor("#111318") : Color.parseColor("#F5FFFFFF"));
-            v.animate().scaleX(f ? 1.11f : 1f).scaleY(f ? 1.11f : 1f)
-                    .translationZ(f ? dp(18) : 0).setDuration(240L).setInterpolator(EMPH).start();
+            v.animate().scaleX(f ? 1.12f : 1f).scaleY(f ? 1.12f : 1f)
+                    .translationY(f ? -dp(2) : 0f)
+                    .translationZ(f ? dp(24) : 0).setDuration(230L).setInterpolator(EMPH).start();
             if (f) onItemFocused(ROW_SETTINGS, v);
         });
-        tile.setOnClickListener(v -> pressThen(v, 1.11f, () -> onClick.onClick(v)));
+        tile.setOnClickListener(v -> pressThen(v, 1.12f, () -> onClick.onClick(v)));
         return tile;
     }
 
-    /** Crisp cinema app tile matching native TV banner clarity: sharp corners, vivid art, bold bright focus frame. */
+    /** Crisp cinema app tile with concentric outer dark-gold focus ring and true 3D pop-out lift. */
     private View makeAppCell(final LoadedCard lc, final int rowIdx, int wDp, int hDp) {
         final LinearLayout cell = new LinearLayout(this);
         cell.setOrientation(LinearLayout.VERTICAL);
         cell.setClipChildren(false);
+        cell.setClipToPadding(false);
         cell.setFocusable(true);
         cell.setClickable(true);
         cell.setLongClickable(true);
 
-        final int cornerDp = (rowIdx == ROW_TV) ? 6 : 8;
+        final int cornerDp = (rowIdx == ROW_TV) ? 7 : 9;
+        final int padPx = dp(4);
+
+        // Outer concentric focus stage: holds the dark-gold ring cleanly OUTSIDE the banner
+        // (zero outline clipping, crisp 1dp dark bevel gap, true centered 3D pop-out above neighbors)
+        final FrameLayout frame = new FrameLayout(this);
+        frame.setClipChildren(false);
+        frame.setClipToPadding(false);
+        frame.setPadding(padPx, padPx, padPx, padPx);
+
+        final GradientDrawable focusRing = new GradientDrawable();
+        focusRing.setColor(Color.parseColor("#E606080E"));
+        focusRing.setCornerRadius(dp(cornerDp + 3));
+        focusRing.setStroke(dp(3), Color.parseColor("#E0A81E"));
+
         final FrameLayout art = new FrameLayout(this);
         final int radius = dp(cornerDp);
         art.setOutlineProvider(new ViewOutlineProvider() {
@@ -870,47 +911,45 @@ public class LauncherActivity extends Activity {
             art.addView(fb, matchParent());
         }
 
-        // Crisp hairline resting edge so dark cards pop cleanly off any wallpaper without washing out colors
-        View idleRim = new View(this);
+        // Subtle resting hairline edge so dark cards separate cleanly from any wallpaper
+        final View idleRim = new View(this);
         idleRim.setBackground(roundRect(Color.TRANSPARENT, cornerDp, 1, Color.parseColor("#2EFFFFFF")));
         art.addView(idleRim, matchParent());
 
-        // Crisp pure-white luminous focus frame (zero milky wash over bright TV logos)
-        final View rim = new View(this);
-        rim.setBackground(roundRect(Color.TRANSPARENT, cornerDp, 3, Color.WHITE));
-        rim.setAlpha(0f);
-        art.addView(rim, matchParent());
-
-        cell.addView(art, new LinearLayout.LayoutParams(dp(wDp), dp(hDp)));
+        frame.addView(art, new FrameLayout.LayoutParams(dp(wDp), dp(hDp)));
+        cell.addView(frame, wrap());
 
         final TextView label = new TextView(this);
         label.setText(lc.meta.label);
         label.setTextColor(Color.WHITE);
-        label.setTextSize(14.5f);
+        label.setTextSize(14f);
         label.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
         label.setGravity(Gravity.CENTER_HORIZONTAL);
         label.setSingleLine(true);
         label.setEllipsize(TextUtils.TruncateAt.END);
         label.setAlpha(0f);
         softShadow(label);
-        LinearLayout.LayoutParams llp = new LinearLayout.LayoutParams(dp(wDp), ViewGroup.LayoutParams.WRAP_CONTENT);
-        llp.topMargin = dp(9);
+        LinearLayout.LayoutParams llp = new LinearLayout.LayoutParams(dp(wDp) + padPx * 2, ViewGroup.LayoutParams.WRAP_CONTENT);
+        llp.topMargin = dp(4);
         cell.addView(label, llp);
 
         LinearLayout.LayoutParams lp = wrap();
-        lp.rightMargin = dp(rowIdx == ROW_TV ? 18 : 20);
+        lp.rightMargin = dp(rowIdx == ROW_TV ? 18 : 18);
         cell.setLayoutParams(lp);
 
         cell.setOnFocusChangeListener((v, f) -> {
-            art.animate().scaleX(f ? 1.09f : 1f).scaleY(f ? 1.09f : 1f)
-                    .translationZ(f ? dp(22) : 0)
-                    .setDuration(f ? 240L : 190L).setInterpolator(EMPH).start();
-            rim.animate().alpha(f ? 1f : 0f).setDuration(160L).start();
-            label.animate().alpha(f ? 1f : 0f).translationY(f ? dp(hDp) * 0.045f + dp(2) : 0f)
-                    .setDuration(f ? 220L : 130L).setInterpolator(EMPH).start();
+            cell.setTranslationZ(f ? dp(24) : 0f);
+            frame.setBackground(f ? focusRing : null);
+            frame.setElevation(f ? dp(22) : 0f);
+            idleRim.setAlpha(f ? 0f : 1f);
+            frame.animate().scaleX(f ? 1.085f : 1f).scaleY(f ? 1.085f : 1f)
+                    .translationY(f ? -dp(2) : 0f)
+                    .setDuration(f ? 220L : 170L).setInterpolator(EMPH).start();
+            label.animate().alpha(f ? 1f : 0f).translationY(f ? dp(5) : 0f)
+                    .setDuration(f ? 210L : 120L).setInterpolator(EMPH).start();
             if (f) onItemFocused(rowIdx, v);
         });
-        cell.setOnClickListener(v -> pressThen(art, 1.09f, () -> launchApp(lc.meta)));
+        cell.setOnClickListener(v -> pressThen(frame, 1.085f, () -> launchApp(lc.meta)));
         cell.setOnLongClickListener(v -> {
             showAppOptionsDialog(lc.meta);
             return true;
@@ -944,8 +983,8 @@ public class LauncherActivity extends Activity {
         }
         boolean vertical = keyCode == KeyEvent.KEYCODE_DPAD_UP || keyCode == KeyEvent.KEYCODE_DPAD_DOWN;
         long now = SystemClock.uptimeMillis();
-        // Holding a key glides at a calm, steady Apple TV cadence instead of jumping.
-        if (ev.getRepeatCount() > 0 && now - lastNavAt < (vertical ? 220L : 95L)) return true;
+        // Exact v3.7 instant single-tap response + smooth held-key glide (never drop quick taps).
+        if (ev.getRepeatCount() > 0 && now - lastNavAt < (vertical ? 200L : 95L)) return true;
         lastNavAt = now;
 
         LinearLayout row = rows[r];
@@ -997,31 +1036,39 @@ public class LauncherActivity extends Activity {
             cell.post(() -> { if (cell.getWidth() > 0) scrollRowTo(r, cell); });
             return;
         }
-        float t = rowTargetX[r];
+        int count = row.getChildCount();
         int idx = row.indexOfChild(cell);
-        int left = cell.getLeft(), right = cell.getRight();
-        int cellCenter = (left + right) / 2;
-        if (idx == 0) {
-            t = 0;
+        if (idx < 0 || count == 0) return;
+
+        int first = Math.max(0, Math.min(rowFirstIdx[r], count - 1));
+        if (idx < first) {
+            // Stepping left past the start of the visible window -> align focused card flush with section title
+            first = idx;
         } else {
-            // Smooth Apple TV carousel: keep focused item gently centered once past the start
-            float desired = w * 0.42f - cellCenter;
-            int margin = dp(72);
-            if (left + desired < margin) desired = margin - left;
-            if (right + desired > w - margin) desired = w - margin - right;
-            t = desired;
+            // Stepping right past the visible shelf -> slide whole cards completely out of view on the left
+            while (first < idx && cell.getRight() - row.getChildAt(first).getLeft() > w) {
+                first++;
+            }
         }
-        float minT = Math.min(0, w - row.getWidth());
-        t = Math.max(minT, Math.min(0, t));
+        rowFirstIdx[r] = first;
+        float t = -row.getChildAt(first).getLeft();
         if (Math.abs(t - rowTargetX[r]) > 0.5f) {
             rowTargetX[r] = t;
-            row.animate().translationX(t).setDuration(360L).setInterpolator(EMPH).start();
+            row.animate().translationX(t).setDuration(320L).setInterpolator(EMPH).start();
+        }
+        // Smoothly fade out cards that slid past the left margin so no awkward sliver remains on screen
+        for (int j = 0; j < count; j++) {
+            View child = row.getChildAt(j);
+            float targetAlpha = (j < first) ? 0f : 1f;
+            if (Math.abs(child.getAlpha() - targetAlpha) > 0.01f) {
+                child.animate().alpha(targetAlpha).setDuration(220L).setInterpolator(SOFT).start();
+            }
         }
     }
 
     private float pageTargetY = 0f;
 
-    /** Moves the whole page only as much as needed to keep the focused section fully in view. */
+    /** Keeps the top widgets 100% fixed; only translates rows below the header if a smaller screen ever overflows. */
     private void scrollPageTo(int r) {
         View page = (View) content.getParent();
         int vh = page.getHeight();
@@ -1030,25 +1077,26 @@ public class LauncherActivity extends Activity {
             return;
         }
         int maxShift = Math.max(0, content.getHeight() - vh);
+        if (maxShift == 0) {
+            if (pageTargetY != 0f) {
+                pageTargetY = 0f;
+                content.animate().translationY(0f).setDuration(240L).setInterpolator(EMPH).start();
+            }
+            return;
+        }
         float ty = pageTargetY;
         if (r <= ROW_TV) {
             ty = 0f;
         } else {
-            int margin = dp(26);
+            int margin = dp(12);
             View sec = sections[r];
             if (sec.getBottom() + ty > vh - margin) ty = vh - margin - sec.getBottom();
             if (sec.getTop() + ty < margin) ty = margin - sec.getTop();
         }
         ty = Math.max(-maxShift, Math.min(0f, ty));
-        pageTargetY = ty;
-        content.animate().translationY(ty).setDuration(400L).setInterpolator(EMPH).start();
-        header.animate().alpha(ty < -dp(24) ? 0.3f : 1f).setDuration(300L).start();
-        // Subtle Apple TV depth parallax on the wallpaper
-        if (wallpaperView != null) {
-            float parallax = ty * 0.08f;
-            float wpScale = ty < -dp(24) ? 1.0f : 1.04f;
-            wallpaperView.animate().translationY(parallax).scaleX(wpScale).scaleY(wpScale)
-                    .setDuration(460L).setInterpolator(EMPH).start();
+        if (Math.abs(ty - pageTargetY) > 0.5f) {
+            pageTargetY = ty;
+            content.animate().translationY(ty).setDuration(260L).setInterpolator(EMPH).start();
         }
     }
 
@@ -1083,9 +1131,16 @@ public class LauncherActivity extends Activity {
 
     private void goToStart() {
         Arrays.fill(lastIndex, 0);
+        Arrays.fill(rowFirstIdx, 0);
         for (int r = 0; r < rows.length; r++) {
             rowTargetX[r] = 0;
-            if (rows[r] != null) rows[r].animate().translationX(0).setDuration(380L).setInterpolator(EMPH).start();
+            if (rows[r] != null) {
+                rows[r].animate().translationX(0).setDuration(340L).setInterpolator(EMPH).start();
+                for (int j = 0; j < rows[r].getChildCount(); j++) {
+                    View ch = rows[r].getChildAt(j);
+                    if (ch.getAlpha() < 0.99f) ch.animate().alpha(1f).setDuration(220L).start();
+                }
+            }
         }
         currentRow = -1;
         focusDefault();
@@ -1387,15 +1442,16 @@ public class LauncherActivity extends Activity {
 
         for (LoadedCard lc : tvCards) {
             if (lc.bmp != null) cardBitmaps.add(lc.bmp);
-            rows[ROW_TV].addView(makeAppCell(lc, ROW_TV, 208, 117));
+            rows[ROW_TV].addView(makeAppCell(lc, ROW_TV, 198, 112));
         }
         for (LoadedCard lc : mobCards) {
             if (lc.bmp != null) cardBitmaps.add(lc.bmp);
-            rows[ROW_MOBILE].addView(makeAppCell(lc, ROW_MOBILE, 180, 102));
+            rows[ROW_MOBILE].addView(makeAppCell(lc, ROW_MOBILE, 172, 96));
         }
         sections[ROW_TV].setVisibility(tvCards.isEmpty() ? View.GONE : View.VISIBLE);
         sections[ROW_MOBILE].setVisibility(mobCards.isEmpty() ? View.GONE : View.VISIBLE);
 
+        rowFirstIdx[ROW_TV] = rowFirstIdx[ROW_MOBILE] = 0;
         rowTargetX[ROW_TV] = rowTargetX[ROW_MOBILE] = 0;
         rows[ROW_TV].setTranslationX(0);
         rows[ROW_MOBILE].setTranslationX(0);
@@ -1789,6 +1845,7 @@ public class LauncherActivity extends Activity {
                         case 3: cleanRam(); break;
                         case 4: showNameDialog(); break;
                         case 5:
+                            manualWeatherReq = true;
                             lastWeatherReq = System.currentTimeMillis();
                             requestNet(NetService.WHAT_WEATHER, null);
                             toast("Updating weather\u2026");
@@ -1911,7 +1968,25 @@ public class LauncherActivity extends Activity {
         lastClockText = key;
 
         int hr = cal.get(Calendar.HOUR_OF_DAY);
-        String part = hr < 12 ? "Good morning" : (hr < 17 ? "Good afternoon" : "Good evening");
+        String part;
+        int timeIcon;
+        if (hr >= 5 && hr < 12) {
+            part = "Good morning";
+            timeIcon = R.drawable.ic_time_morning;
+        } else if (hr >= 12 && hr < 17) {
+            part = "Good afternoon";
+            timeIcon = R.drawable.ic_time_afternoon;
+        } else if (hr >= 17 && hr < 20) {
+            part = "Good evening";
+            timeIcon = R.drawable.ic_time_evening;
+        } else if (hr >= 20) {
+            part = "Good evening";
+            timeIcon = R.drawable.ic_time_night;
+        } else {
+            part = "Good night";
+            timeIcon = R.drawable.ic_time_night;
+        }
+        if (greetingIconView != null) greetingIconView.setImageResource(timeIcon);
         greetingView.setText(part + ", " + prefs.getString(KEY_USER_NAME, "Bajee"));
         clockView.setText(clock);
 
@@ -1963,6 +2038,26 @@ public class LauncherActivity extends Activity {
 
     private void strongShadow(TextView tv) {
         tv.setShadowLayer(dp(10), 0, dp(2), Color.parseColor("#D9000000"));
+    }
+
+    /** Single-layer hardware-friendly frosted glass rect (half the GPU passes of LayerDrawable). */
+    private Drawable fastGlassRect(int radiusDp, int baseColor, int borderColor) {
+        GradientDrawable d = new GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[]{Color.parseColor("#CC1B2336"), baseColor});
+        d.setCornerRadius(dp(radiusDp));
+        d.setStroke(dp(1), borderColor);
+        return d;
+    }
+
+    /** Single-layer hardware-friendly frosted glass oval (half the GPU passes of LayerDrawable). */
+    private Drawable fastGlassOval(int baseColor, int borderColor) {
+        GradientDrawable d = new GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[]{Color.parseColor("#CC1D263B"), baseColor});
+        d.setShape(GradientDrawable.OVAL);
+        d.setStroke(dp(1), borderColor);
+        return d;
     }
 
     private GradientDrawable roundRect(int fill, int radiusDp, int strokeDp, int strokeColor) {

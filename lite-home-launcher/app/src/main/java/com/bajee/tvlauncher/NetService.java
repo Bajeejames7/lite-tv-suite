@@ -93,6 +93,7 @@ public final class NetService extends Service {
         try {
             c.setConnectTimeout(6000);
             c.setReadTimeout(readTimeout);
+            c.setRequestProperty("User-Agent", "LiteTVLauncher/3.18 (AndroidTV; Kutus)");
             if (c.getResponseCode() != 200) return null;
             StringBuilder sb = new StringBuilder();
             try (BufferedReader br = new BufferedReader(
@@ -106,18 +107,117 @@ public final class NetService extends Service {
         }
     }
 
+    /**
+     * Fetches accurate local weather for Kutus, Kirinyaga, Kenya:
+     * 1. Primary: MET Norway (Yr.no) ECMWF high-resolution locationforecast (accurate rain thresholds).
+     * 2. Fallback: Open-Meteo current observation with <0.25mm trace-drizzle noise filtering.
+     */
     private boolean fetchWeather() throws Exception {
+        if (fetchWeatherMetNorway()) return true;
+        return fetchWeatherOpenMeteo();
+    }
+
+    private boolean fetchWeatherMetNorway() {
+        try {
+            String body = httpGet(String.format(Locale.US,
+                    "https://api.met.no/weatherapi/locationforecast/2.0/compact?lat=%.4f&lon=%.4f",
+                    LAT, LON), 7000);
+            if (body == null) return false;
+            JSONArray ts = new JSONObject(body)
+                    .getJSONObject("properties")
+                    .getJSONArray("timeseries");
+            if (ts.length() == 0) return false;
+
+            // Pick the timeseries slot closest to now (UTC)
+            long nowMs = System.currentTimeMillis();
+            java.text.SimpleDateFormat iso = new java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US);
+            iso.setTimeZone(java.util.TimeZone.getTimeZone("UTC"));
+            JSONObject best = ts.getJSONObject(0);
+            long bestDiff = Long.MAX_VALUE;
+            int limit = Math.min(ts.length(), 6);
+            for (int i = 0; i < limit; i++) {
+                JSONObject item = ts.getJSONObject(i);
+                try {
+                    java.util.Date dt = iso.parse(item.optString("time", ""));
+                    if (dt != null) {
+                        long diff = Math.abs(dt.getTime() - nowMs);
+                        if (diff < bestDiff) {
+                            bestDiff = diff;
+                            best = item;
+                        }
+                    }
+                } catch (Exception ignored) { }
+            }
+
+            JSONObject data = best.getJSONObject("data");
+            JSONObject details = data.getJSONObject("instant").getJSONObject("details");
+            double tempVal = details.optDouble("air_temperature", Double.NaN);
+            if (Double.isNaN(tempVal)) return false;
+            double cloudPct = details.optDouble("cloud_area_fraction", 50.0);
+
+            String sym = "";
+            double precip = 0.0;
+            JSONObject next1 = data.optJSONObject("next_1_hours");
+            if (next1 == null) next1 = data.optJSONObject("next_6_hours");
+            if (next1 != null) {
+                JSONObject sum = next1.optJSONObject("summary");
+                if (sum != null) sym = sum.optString("symbol_code", "");
+                JSONObject nd = next1.optJSONObject("details");
+                if (nd != null) precip = nd.optDouble("precipitation_amount", 0.0);
+            }
+
+            int code = metSymbolToWmo(sym, precip, cloudPct);
+            int temp = (int) Math.round(tempVal);
+            String text = code + "|" + temp + "\u00B0  " + weatherCodeText(code);
+            writeAtomic(FILE_WEATHER, text.getBytes(StandardCharsets.UTF_8));
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private boolean fetchWeatherOpenMeteo() throws Exception {
         String body = httpGet(String.format(Locale.US,
-                "https://api.open-meteo.com/v1/forecast?latitude=%.4f&longitude=%.4f&current_weather=true",
+                "https://api.open-meteo.com/v1/forecast?latitude=%.4f&longitude=%.4f&current=temperature_2m,weather_code,precipitation,cloud_cover&timezone=auto",
                 LAT, LON), 6000);
         if (body == null) return false;
-        JSONObject cur = new JSONObject(body).optJSONObject("current_weather");
-        if (cur == null) return false;
-        int temp = (int) Math.round(cur.optDouble("temperature", 22.0));
-        int code = cur.optInt("weathercode", 2);
+        JSONObject root = new JSONObject(body);
+        JSONObject cur = root.optJSONObject("current");
+        if (cur == null || !cur.has("temperature_2m")) return false;
+        double tempVal = cur.optDouble("temperature_2m", 22.0);
+        int code = cur.optInt("weather_code", 2);
+        double precip = cur.optDouble("precipitation", 0.0);
+        double cloudPct = cur.optDouble("cloud_cover", 50.0);
+
+        // Ignore bogus <0.25mm model drizzle/rain noise; fall back to actual cloud cover
+        if ((code >= 51 && code <= 67 || code >= 80 && code <= 82) && precip < 0.25) {
+            code = cloudToWmo(cloudPct);
+        }
+        int temp = (int) Math.round(tempVal);
         String text = code + "|" + temp + "\u00B0  " + weatherCodeText(code);
         writeAtomic(FILE_WEATHER, text.getBytes(StandardCharsets.UTF_8));
         return true;
+    }
+
+    private static int metSymbolToWmo(String sym, double precip, double cloudPct) {
+        String s = (sym != null) ? sym.toLowerCase(Locale.US) : "";
+        if (s.contains("thunder")) return 95;
+        if (s.contains("heavyrain") || s.contains("rain")) {
+            if (precip < 0.2 && s.contains("light")) return cloudToWmo(cloudPct);
+            return s.contains("shower") ? 80 : 61;
+        }
+        if (s.contains("sleet") || s.contains("snow")) return 71;
+        if (s.contains("fog")) return 45;
+        if (s.contains("partlycloudy") || s.contains("fair")) return 2;
+        if (s.contains("cloudy")) return 3;
+        if (s.contains("clearsky")) return 0;
+        return cloudToWmo(cloudPct);
+    }
+
+    private static int cloudToWmo(double cloudPct) {
+        if (cloudPct >= 78.0) return 3;
+        if (cloudPct >= 28.0) return 2;
+        return 0;
     }
 
     private boolean fetchBingList() throws Exception {
@@ -170,8 +270,10 @@ public final class NetService extends Service {
 
     private static String weatherCodeText(int code) {
         if (code == 0) return "Clear";
-        if (code <= 3) return "Partly cloudy";
+        if (code <= 2) return "Partly cloudy";
+        if (code == 3) return "Cloudy";
         if (code <= 48) return "Foggy";
+        if (code <= 55) return "Drizzle";
         if (code <= 67) return "Rain";
         if (code <= 77) return "Snow";
         if (code <= 82) return "Showers";
