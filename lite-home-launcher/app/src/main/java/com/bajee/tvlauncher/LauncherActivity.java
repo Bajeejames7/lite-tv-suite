@@ -823,7 +823,7 @@ public class LauncherActivity extends Activity {
         tile.setFocusable(true);
         tile.setClickable(true);
         final Drawable idle = fastGlassRect(18, Color.parseColor("#B50B101C"), Color.parseColor("#4DFFFFFF"));
-        final GradientDrawable focused = roundRect(Color.parseColor("#FAFFFFFF"), 18, 3, Color.parseColor("#E0A81E"));
+        final GradientDrawable focused = roundRect(Color.parseColor("#FAFFFFFF"), 18, 3, Color.parseColor("#F2C138"));
         tile.setBackground(idle);
         tile.setOutlineProvider(ViewOutlineProvider.BACKGROUND);
 
@@ -870,26 +870,26 @@ public class LauncherActivity extends Activity {
         cell.setLongClickable(true);
 
         final int cornerDp = (rowIdx == ROW_TV) ? 7 : 9;
-        final int padPx = dp(4);
+        final int strokePx = dp(3);
+        final int innerRad = dp(cornerDp);
 
-        // Outer concentric focus stage: holds the dark-gold ring cleanly OUTSIDE the banner
-        // (zero outline clipping, crisp 1dp dark bevel gap, true centered 3D pop-out above neighbors)
+        // Outer concentric focus frame: padding == strokeWidth & outerRadius == innerRadius + strokeWidth
+        // so the warm-gold outline wraps all 4 edges & corners of every TV & Mobile app with exact symmetry.
         final FrameLayout frame = new FrameLayout(this);
         frame.setClipChildren(false);
         frame.setClipToPadding(false);
-        frame.setPadding(padPx, padPx, padPx, padPx);
+        frame.setPadding(strokePx, strokePx, strokePx, strokePx);
 
         final GradientDrawable focusRing = new GradientDrawable();
-        focusRing.setColor(Color.parseColor("#E606080E"));
-        focusRing.setCornerRadius(dp(cornerDp + 3));
-        focusRing.setStroke(dp(3), Color.parseColor("#E0A81E"));
+        focusRing.setColor(Color.TRANSPARENT);
+        focusRing.setCornerRadius(innerRad + strokePx);
+        focusRing.setStroke(strokePx, Color.parseColor("#F2C138"));
 
         final FrameLayout art = new FrameLayout(this);
-        final int radius = dp(cornerDp);
         art.setOutlineProvider(new ViewOutlineProvider() {
             @Override
             public void getOutline(View view, Outline outline) {
-                outline.setRoundRect(0, 0, view.getWidth(), view.getHeight(), radius);
+                outline.setRoundRect(0, 0, view.getWidth(), view.getHeight(), innerRad);
             }
         });
         art.setClipToOutline(true);
@@ -929,7 +929,7 @@ public class LauncherActivity extends Activity {
         label.setEllipsize(TextUtils.TruncateAt.END);
         label.setAlpha(0f);
         softShadow(label);
-        LinearLayout.LayoutParams llp = new LinearLayout.LayoutParams(dp(wDp) + padPx * 2, ViewGroup.LayoutParams.WRAP_CONTENT);
+        LinearLayout.LayoutParams llp = new LinearLayout.LayoutParams(dp(wDp) + strokePx * 2, ViewGroup.LayoutParams.WRAP_CONTENT);
         llp.topMargin = dp(4);
         cell.addView(label, llp);
 
