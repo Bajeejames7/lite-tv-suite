@@ -33,6 +33,11 @@ import android.graphics.drawable.AdaptiveIconDrawable;
 import android.graphics.drawable.BitmapDrawable;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
+import android.media.AudioManager;
+import android.media.MediaMetadata;
+import android.media.session.MediaController;
+import android.media.session.MediaSessionManager;
+import android.media.session.PlaybackState;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -141,6 +146,28 @@ public class LauncherActivity extends Activity {
             "com.spotify.tv.android"
     );
 
+    /** Music / audio apps that must keep playing in the background (never killed by Boost RAM while audio is on). */
+    static final Set<String> MUSIC_PKGS = new HashSet<>(Arrays.asList(
+            "com.spotify.tv.android",
+            "com.spotify.music",
+            "com.google.android.apps.youtube.music",
+            "com.google.android.youtube.tvmusic",
+            "com.apple.android.music",
+            "com.afmobi.boomplayer",
+            "com.audiomack",
+            "deezer.android.tv",
+            "deezer.android.app",
+            "com.aspiro.tidal",
+            "com.soundcloud.android",
+            "com.amazon.mp3",
+            "org.smarttube.stable",
+            "com.google.android.youtube.tv",
+            "com.plexapp.android"
+    ));
+
+    /** Hide a paused Now Playing card after this long without playback. */
+    private static final long NOW_PAUSED_KEEP_MS = 10L * 60L * 1000L;
+
     /** Apple TV / tvOS-style crisp ease-out curve: instant response, silk settle. */
     private static final Interpolator EMPH = new PathInterpolator(0.16f, 1f, 0.3f, 1f);
     private static final Interpolator SOFT = new PathInterpolator(0.25f, 0.1f, 0.25f, 1f);
@@ -184,10 +211,34 @@ public class LauncherActivity extends Activity {
 
     private boolean manualWeatherReq = false;
 
+    // Focus-tinted colour wash (two static gradient layers crossfaded, no blur / no clipPath).
+    private View washA, washB;
+    private boolean washAFront = true;
+    private int washColor = 0, pendingWash = 0;
+    private final Runnable washApply = () -> applyWash(pendingWash);
+
+    // Now Playing card + quick-row media controls.
+    private View nowCard;
+    private ImageView nowArt;
+    private TextView nowSrc, nowTitle, nowSub;
+    private ImageView nowPlayBtn, nowNextBtn, nowPrevBtn;
+    private LinearLayout nowControls;
+    private Bitmap nowArtBmp;
+    private MediaController nowController;
+    private boolean nowMetaDirty = true;
+    private String nowTitleStr, nowSubStr;
+    private String nowPkg = null, nowKey = "";
+    private boolean nowShown = false, nowIdle = true;
+    private String nowLastPkg = null;
+    private static final String KEY_NOW_LAST_PKG = "now_last_pkg";
+    private long lastPlayingAt = 0L, listenerRetryAt = 0L;
+
     private final Runnable ticker = new Runnable() {
         @Override
         public void run() {
             updateClockAndGreeting();
+            refreshNowPlaying();
+            if (!BrightnessKeyService.isConnected()) ensureBrightnessServiceEnabled();
             if (statsView != null) statsView.refreshStats();
             refreshUsbState(true);
             maybeAutoRotateWallpaper();
@@ -204,13 +255,40 @@ public class LauncherActivity extends Activity {
     };
 
     private ContentObserver a11yObserver;
+    private long lastA11yRebindAt = 0L;
+    private final long createdAt = SystemClock.elapsedRealtime();
 
     /** Self-heals CH+/CH- BrightnessKeyService if the TV firmware resets enabled_accessibility_services on wake/boot. */
     private void ensureBrightnessServiceEnabled() {
         try {
             String target = getPackageName() + "/.BrightnessKeyService";
             String cur = Settings.Secure.getString(getContentResolver(), Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES);
-            if (cur != null && (cur.contains(target) || cur.contains(getPackageName() + "/" + getPackageName() + ".BrightnessKeyService"))) {
+            String full = getPackageName() + "/" + getPackageName() + ".BrightnessKeyService";
+            if (cur != null && (cur.contains(target) || cur.contains(full))) {
+                // Listed but not bound (Android doesn't rebind after an app update):
+                // drop our entry, then ALWAYS put it back 700 ms later.
+                long now = SystemClock.elapsedRealtime();
+                if (!BrightnessKeyService.isConnected() && now - createdAt > 8000L
+                        && now - lastA11yRebindAt > 60000L) {
+                    lastA11yRebindAt = now;
+                    final String original = cur;
+                    StringBuilder sb = new StringBuilder();
+                    for (String part : cur.split(":")) {
+                        if (part.isEmpty() || part.equals(target) || part.equals(full)) continue;
+                        if (sb.length() > 0) sb.append(':');
+                        sb.append(part);
+                    }
+                    try {
+                        Settings.Secure.putString(getContentResolver(), Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES, sb.toString());
+                    } finally {
+                        handler.postDelayed(() -> {
+                            try {
+                                Settings.Secure.putString(getContentResolver(), Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES, original);
+                                Settings.Secure.putInt(getContentResolver(), Settings.Secure.ACCESSIBILITY_ENABLED, 1);
+                            } catch (Throwable ignored) { }
+                        }, 700L);
+                    }
+                }
                 return;
             }
             String next = (cur == null || cur.trim().isEmpty()) ? target : (cur.trim() + ":" + target);
@@ -274,10 +352,12 @@ public class LauncherActivity extends Activity {
     private static final class LoadedCard {
         final AppMeta meta;
         final Bitmap bmp;
+        final int tint;
 
         LoadedCard(AppMeta meta, Bitmap bmp) {
             this.meta = meta;
             this.bmp = bmp;
+            this.tint = washTint(bmp);
         }
     }
 
@@ -358,6 +438,7 @@ public class LauncherActivity extends Activity {
 
         refreshUsbState(false);
         ensureBrightnessServiceEnabled();
+        ensureMediaListenerEnabled();
         try {
             a11yObserver = new ContentObserver(handler) {
                 @Override
@@ -408,6 +489,13 @@ public class LauncherActivity extends Activity {
     }
 
     @Override
+    protected void onStop() {
+        detachNowController();
+        nowKey = "";
+        super.onStop();
+    }
+
+    @Override
     public void onTrimMemory(int level) {
         super.onTrimMemory(level);
         // Home is hidden and the system is under pressure: hand everything back to the video app.
@@ -422,6 +510,7 @@ public class LauncherActivity extends Activity {
     @Override
     protected void onDestroy() {
         handler.removeCallbacksAndMessages(null);
+        detachNowController();
         releaseWallpaper();
         releaseCards();
         if (a11yObserver != null) {
@@ -465,6 +554,18 @@ public class LauncherActivity extends Activity {
                 Color.parseColor("#8C04070D"), Color.parseColor("#2404070D"),
                 Color.parseColor("#4D04070D"), Color.parseColor("#CC04070D")}));
         root.addView(scrim, matchParent());
+
+        // Focus-tinted colour wash over the lower part of the screen (rows area).
+        // Two static single-gradient layers crossfaded by alpha: cheap on Mali-400.
+        int washH = Math.round(getResources().getDisplayMetrics().heightPixels * 0.72f);
+        washA = new View(this);
+        washB = new View(this);
+        for (View w : new View[]{washA, washB}) {
+            w.setAlpha(0f);
+            FrameLayout.LayoutParams wlp = new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, washH);
+            wlp.gravity = Gravity.BOTTOM;
+            root.addView(w, wlp);
+        }
 
         // Fixed single-screen executive shell: top widgets stay 100% locked at top;
         // all 3 sections fit cleanly in one glance on 1080p with zero vertical scroll.
@@ -576,7 +677,19 @@ public class LauncherActivity extends Activity {
         dlp.topMargin = dp(3);
         left.addView(metaRow, dlp);
 
-        top.addView(left, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        top.addView(left, wrap());
+
+        // Middle of the header: always-on Now Playing widget. Same top edge, height, radius and glass
+        // as the System card on the right (quick bar 42dp + 9dp gap above it), so the row lines up.
+        FrameLayout middle = new FrameLayout(this);
+        middle.setClipChildren(false);
+        FrameLayout.LayoutParams cardLp = new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(112));
+        cardLp.topMargin = dp(51);
+        middle.addView(buildNowPlayingCard(), cardLp);
+        LinearLayout.LayoutParams midLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        midLp.leftMargin = dp(28);
+        midLp.rightMargin = dp(20);
+        top.addView(middle, midLp);
 
         LinearLayout right = new LinearLayout(this);
         right.setOrientation(LinearLayout.VERTICAL);
@@ -745,7 +858,7 @@ public class LauncherActivity extends Activity {
         } else {
             boolean wasFocused = usbBtn.hasFocus();
             if (usbBtn.getParent() == quick) quick.removeView(usbBtn);
-            lastIndex[ROW_QUICK] = Math.max(0, Math.min(lastIndex[ROW_QUICK], quick.getChildCount() - 1));
+            lastIndex[ROW_QUICK] = Math.max(0, Math.min(lastIndex[ROW_QUICK], rowItems(ROW_QUICK).size() - 1));
             if (wasFocused && quick.getChildCount() > 0) quick.getChildAt(0).requestFocus();
             if (announce) toast("USB drive removed");
         }
@@ -947,7 +1060,10 @@ public class LauncherActivity extends Activity {
                     .setDuration(f ? 220L : 170L).setInterpolator(EMPH).start();
             label.animate().alpha(f ? 1f : 0f).translationY(f ? dp(5) : 0f)
                     .setDuration(f ? 210L : 120L).setInterpolator(EMPH).start();
-            if (f) onItemFocused(rowIdx, v);
+            if (f) {
+                onItemFocused(rowIdx, v);
+                requestWash(lc.tint);
+            }
         });
         cell.setOnClickListener(v -> pressThen(frame, 1.085f, () -> launchApp(lc.meta)));
         cell.setOnLongClickListener(v -> {
@@ -961,8 +1077,20 @@ public class LauncherActivity extends Activity {
     // Navigation & motion
     // =====================================================================================
 
+    /** Focusable items of a row. The quick row also includes the Now Playing widget's buttons (when shown). */
+    private List<View> rowItems(int r) {
+        List<View> out = new ArrayList<>();
+        if (r == ROW_QUICK && nowShown && nowControls != null) {
+            for (int j = 0; j < nowControls.getChildCount(); j++) out.add(nowControls.getChildAt(j));
+        }
+        LinearLayout row = rows[r];
+        if (row != null) for (int j = 0; j < row.getChildCount(); j++) out.add(row.getChildAt(j));
+        return out;
+    }
+
     private int rowIndexOf(View v) {
         if (v == null) return -1;
+        if (nowControls != null && v.getParent() == nowControls) return ROW_QUICK;
         for (int i = 0; i < rows.length; i++) {
             if (rows[i] != null && v.getParent() == rows[i]) return i;
         }
@@ -987,15 +1115,15 @@ public class LauncherActivity extends Activity {
         if (ev.getRepeatCount() > 0 && now - lastNavAt < (vertical ? 200L : 95L)) return true;
         lastNavAt = now;
 
-        LinearLayout row = rows[r];
-        int i = row.indexOfChild(f);
+        List<View> items = rowItems(r);
+        int i = items.indexOf(f);
         switch (keyCode) {
             case KeyEvent.KEYCODE_DPAD_LEFT:
-                if (i > 0) row.getChildAt(i - 1).requestFocus();
+                if (i > 0) items.get(i - 1).requestFocus();
                 else bump(f, -1, false);
                 return true;
             case KeyEvent.KEYCODE_DPAD_RIGHT:
-                if (i < row.getChildCount() - 1) row.getChildAt(i + 1).requestFocus();
+                if (i >= 0 && i < items.size() - 1) items.get(i + 1).requestFocus();
                 else bump(f, 1, false);
                 return true;
             default:
@@ -1006,16 +1134,23 @@ public class LauncherActivity extends Activity {
                     bump(f, dir, true);
                     return true;
                 }
-                lastIndex[r] = i;
-                int idx = Math.max(0, Math.min(lastIndex[nr], rows[nr].getChildCount() - 1));
-                rows[nr].getChildAt(idx).requestFocus();
+                lastIndex[r] = Math.max(0, i);
+                List<View> target = rowItems(nr);
+                if (target.isEmpty()) return true;
+                int idx = Math.max(0, Math.min(lastIndex[nr], target.size() - 1));
+                // Coming up into the header always lands on Play / Pause.
+                if (nr == ROW_QUICK && dir < 0 && nowShown && nowPlayBtn != null) {
+                    int p = target.indexOf(nowPlayBtn);
+                    if (p >= 0) idx = p;
+                }
+                target.get(idx).requestFocus();
                 return true;
         }
     }
 
     private void onItemFocused(int r, View v) {
-        LinearLayout row = rows[r];
-        lastIndex[r] = row.indexOfChild(v);
+        lastIndex[r] = Math.max(0, rowItems(r).indexOf(v));
+        if (r == ROW_QUICK || r == ROW_SETTINGS) requestWash(0);
         if (r != currentRow) {
             currentRow = r;
             scrollPageTo(r);
@@ -1897,18 +2032,434 @@ public class LauncherActivity extends Activity {
     }
 
     // =====================================================================================
+    // Focus colour wash
+    // =====================================================================================
+
+    /** Calm, saturated tint taken from an app's card art (0 = no wash). Runs on the loader thread. */
+    private static int washTint(Bitmap b) {
+        if (b == null || b.isRecycled()) return 0;
+        try {
+            int c = vibrantColor(b);
+            float[] hsv = new float[3];
+            Color.colorToHSV(c, hsv);
+            if (hsv[1] < 0.15f) return Color.HSVToColor(new float[]{218f, 0.35f, 0.50f});
+            return Color.HSVToColor(new float[]{hsv[0], Math.max(0.5f, Math.min(0.9f, hsv[1])), 0.62f});
+        } catch (Throwable t) {
+            return 0;
+        }
+    }
+
+    /** Debounced so holding LEFT/RIGHT doesn't crossfade on every step. */
+    private void requestWash(int color) {
+        pendingWash = color;
+        handler.removeCallbacks(washApply);
+        handler.postDelayed(washApply, 160L);
+    }
+
+    private void applyWash(int color) {
+        if (washA == null || washB == null) return;
+        if (color == washColor) return;
+        washColor = color;
+        View front = washAFront ? washA : washB;
+        View back = washAFront ? washB : washA;
+        if (color == 0) {
+            front.animate().alpha(0f).setDuration(320L).setInterpolator(SOFT).start();
+            back.animate().alpha(0f).setDuration(320L).setInterpolator(SOFT).start();
+            return;
+        }
+        int r = Color.red(color), g = Color.green(color), b = Color.blue(color);
+        back.animate().cancel();
+        back.setBackground(new GradientDrawable(GradientDrawable.Orientation.BOTTOM_TOP, new int[]{
+                Color.argb(0x8C, r, g, b), Color.argb(0x38, r, g, b), Color.argb(0, r, g, b)}));
+        back.animate().alpha(1f).setDuration(380L).setInterpolator(SOFT).start();
+        front.animate().alpha(0f).setDuration(380L).setInterpolator(SOFT).start();
+        washAFront = !washAFront;
+    }
+
+    // =====================================================================================
+    // Now Playing (background music)
+    // =====================================================================================
+
+    private View buildNowPlayingCard() {
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.HORIZONTAL);
+        card.setGravity(Gravity.CENTER_VERTICAL);
+        card.setBackground(roundRect(Color.parseColor("#C20B101C"), 18, 1, Color.parseColor("#54FFFFFF")));
+        card.setPadding(dp(12), dp(12), dp(16), dp(12));
+        card.setClipChildren(false);
+        card.setClipToPadding(false);
+
+        nowArt = new ImageView(this);
+        nowArt.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        nowArt.setBackgroundColor(Color.parseColor("#1B2336"));
+        final int artRad = dp(12);
+        nowArt.setOutlineProvider(new ViewOutlineProvider() {
+            @Override
+            public void getOutline(View view, Outline outline) {
+                outline.setRoundRect(0, 0, view.getWidth(), view.getHeight(), artRad);
+            }
+        });
+        nowArt.setClipToOutline(true);
+        card.addView(nowArt, new LinearLayout.LayoutParams(dp(88), dp(88)));
+
+        LinearLayout text = new LinearLayout(this);
+        text.setOrientation(LinearLayout.VERTICAL);
+        text.setGravity(Gravity.CENTER_VERTICAL);
+
+        nowSrc = new TextView(this);
+        nowSrc.setTextColor(Color.parseColor("#F2C138"));
+        nowSrc.setTextSize(11f);
+        nowSrc.setLetterSpacing(0.08f);
+        nowSrc.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        nowSrc.setSingleLine(true);
+        nowSrc.setEllipsize(TextUtils.TruncateAt.END);
+        text.addView(nowSrc, wrap());
+
+        nowTitle = new TextView(this);
+        nowTitle.setTextColor(Color.WHITE);
+        nowTitle.setTextSize(17f);
+        nowTitle.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        nowTitle.setSingleLine(true);
+        nowTitle.setEllipsize(TextUtils.TruncateAt.END);
+        LinearLayout.LayoutParams tlp = wrap();
+        tlp.topMargin = dp(2);
+        text.addView(nowTitle, tlp);
+
+        nowSub = new TextView(this);
+        nowSub.setTextColor(Color.parseColor("#B8C2D6"));
+        nowSub.setTextSize(13.5f);
+        nowSub.setSingleLine(true);
+        nowSub.setEllipsize(TextUtils.TruncateAt.END);
+        LinearLayout.LayoutParams slp = wrap();
+        slp.topMargin = dp(1);
+        text.addView(nowSub, slp);
+
+        LinearLayout.LayoutParams xlp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        xlp.leftMargin = dp(14);
+        card.addView(text, xlp);
+
+        // Universal controls for whatever is playing (any app with a media session, or a media key fallback)
+        nowControls = new LinearLayout(this);
+        nowControls.setOrientation(LinearLayout.HORIZONTAL);
+        nowControls.setGravity(Gravity.CENTER_VERTICAL);
+        nowControls.setClipChildren(false);
+        nowPrevBtn = (ImageView) makeQuickButton(R.drawable.ic_prev, "Previous",
+                v -> mediaCommand(KeyEvent.KEYCODE_MEDIA_PREVIOUS));
+        nowPlayBtn = (ImageView) makeQuickButton(R.drawable.ic_pause, "Play / Pause",
+                v -> mediaCommand(KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE));
+        nowNextBtn = (ImageView) makeQuickButton(R.drawable.ic_next, "Next",
+                v -> mediaCommand(KeyEvent.KEYCODE_MEDIA_NEXT));
+        nowControls.addView(nowPrevBtn);
+        nowControls.addView(nowPlayBtn);
+        nowControls.addView(nowNextBtn);
+        LinearLayout.LayoutParams clp2 = wrap();
+        clp2.leftMargin = dp(4);
+        card.addView(nowControls, clp2);
+
+        nowCard = card;
+        nowShown = true; // always on screen; its buttons are always part of the quick row
+        lastIndex[ROW_QUICK] = 1; // pressing UP from the apps lands on Play / Pause
+        nowLastPkg = prefs.getString(KEY_NOW_LAST_PKG, null);
+        renderIdle();
+        return card;
+    }
+
+    /** Self-enables the (empty) notification listener so media sessions are readable; harmless if refused. */
+    private void ensureMediaListenerEnabled() {
+        try {
+            String target = new ComponentName(this, MediaListener.class).flattenToString();
+            String cur = Settings.Secure.getString(getContentResolver(), "enabled_notification_listeners");
+            if (cur != null && cur.contains(target)) return;
+            String next = (cur == null || cur.trim().isEmpty()) ? target : (cur.trim() + ":" + target);
+            Settings.Secure.putString(getContentResolver(), "enabled_notification_listeners", next);
+        } catch (Throwable ignored) { }
+    }
+
+    private final MediaController.Callback nowCallback = new MediaController.Callback() {
+        @Override
+        public void onMetadataChanged(MediaMetadata metadata) {
+            nowMetaDirty = true;
+            refreshNowPlaying();
+        }
+
+        @Override
+        public void onPlaybackStateChanged(PlaybackState state) {
+            refreshNowPlaying();
+        }
+
+        @Override
+        public void onSessionDestroyed() {
+            detachNowController();
+            refreshNowPlaying();
+        }
+    };
+
+    private void detachNowController() {
+        if (nowController != null) {
+            try { nowController.unregisterCallback(nowCallback); } catch (Throwable ignored) { }
+        }
+        nowController = null;
+        nowMetaDirty = true;
+    }
+
+    /**
+     * Polled from the 2 s ticker (only while Home is on screen) and driven by session callbacks.
+     * Playback state is cheap; metadata + cover art are read only when the track changes. Never throws.
+     */
+    private void refreshNowPlaying() {
+        if (nowCard == null) return;
+        try {
+            long now = SystemClock.uptimeMillis();
+            boolean sessionsReadable = false;
+
+            if (now >= listenerRetryAt) {
+                try {
+                    MediaSessionManager msm = (MediaSessionManager) getSystemService(Context.MEDIA_SESSION_SERVICE);
+                    List<MediaController> list = msm == null ? null
+                            : msm.getActiveSessions(new ComponentName(this, MediaListener.class));
+                    sessionsReadable = list != null;
+                    MediaController best = null;
+                    int bestRank = 0;
+                    if (list != null) {
+                        for (MediaController mc : list) {
+                            if (mc == null || "com.android.bluetooth".equals(mc.getPackageName())) continue;
+                            int rank = stateRank(mc.getPlaybackState());
+                            if (rank > bestRank) { bestRank = rank; best = mc; }
+                        }
+                    }
+                    if (best == null) {
+                        detachNowController();
+                    } else if (nowController == null
+                            || !best.getSessionToken().equals(nowController.getSessionToken())) {
+                        detachNowController();
+                        nowController = best;
+                        nowController.registerCallback(nowCallback, handler);
+                        nowMetaDirty = true;
+                    }
+                } catch (SecurityException se) {
+                    // Listener not allowed (yet): retry in a minute, use the audio-only fallback meanwhile.
+                    listenerRetryAt = now + 60_000L;
+                    detachNowController();
+                    ensureMediaListenerEnabled();
+                }
+            }
+
+            String pkg = null;
+            boolean playing = false;
+            MediaController ctl = nowController;
+            if (ctl != null) {
+                pkg = ctl.getPackageName();
+                playing = stateRank(ctl.getPlaybackState()) == 3;
+                if (nowMetaDirty) {
+                    nowMetaDirty = false;
+                    String title = null, sub = null;
+                    Bitmap art = null;
+                    MediaMetadata md = ctl.getMetadata();
+                    if (md != null) {
+                        title = md.getString(MediaMetadata.METADATA_KEY_TITLE);
+                        if (title == null) title = md.getString(MediaMetadata.METADATA_KEY_DISPLAY_TITLE);
+                        sub = md.getString(MediaMetadata.METADATA_KEY_ARTIST);
+                        if (sub == null) sub = md.getString(MediaMetadata.METADATA_KEY_ALBUM_ARTIST);
+                        if (sub == null) sub = md.getString(MediaMetadata.METADATA_KEY_DISPLAY_SUBTITLE);
+                        art = md.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART);
+                        if (art == null) art = md.getBitmap(MediaMetadata.METADATA_KEY_ART);
+                        if (art == null) art = md.getBitmap(MediaMetadata.METADATA_KEY_DISPLAY_ICON);
+                    }
+                    nowTitleStr = title;
+                    nowSubStr = sub;
+                    setNowArt(art, pkg);
+                    nowKey = "";
+                }
+            } else {
+                AudioManager au = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+                if (au != null && au.isMusicActive()) {
+                    playing = true;
+                    if (nowMetaDirty) {
+                        nowMetaDirty = false;
+                        nowTitleStr = "Music playing";
+                        nowSubStr = "Playing in the background";
+                        setNowArt(null, null);
+                    }
+                }
+            }
+
+            if (playing) lastPlayingAt = now;
+            boolean show = (ctl != null || playing) && (playing || now - lastPlayingAt < NOW_PAUSED_KEEP_MS);
+            nowPkg = show ? pkg : null;
+
+            String key = show ? (pkg + "|" + nowTitleStr + "|" + nowSubStr + "|" + playing) : ("idle|" + nowLastPkg);
+            if (key.equals(nowKey)) return;
+            nowKey = key;
+
+            if (!show) {
+                renderIdle();
+                return;
+            }
+            if (playing && pkg != null && !pkg.equals(nowLastPkg)) {
+                nowLastPkg = pkg;
+                prefs.edit().putString(KEY_NOW_LAST_PKG, pkg).apply();
+            }
+            String appLabel = "";
+            if (pkg != null) {
+                try {
+                    appLabel = getPackageManager().getApplicationLabel(
+                            getPackageManager().getApplicationInfo(pkg, 0)).toString();
+                } catch (Exception ignored) { }
+            }
+            nowSrc.setText((playing ? "NOW PLAYING" : "PAUSED")
+                    + (appLabel.isEmpty() ? "" : "  \u00B7  " + appLabel.toUpperCase(Locale.getDefault())));
+            String t = nowTitleStr;
+            nowTitle.setText(t != null && !t.isEmpty() ? t : (appLabel.isEmpty() ? "Music" : appLabel));
+            String s = nowSubStr;
+            nowSub.setText(s != null ? s : "");
+            nowSub.setVisibility(s != null && !s.isEmpty() ? View.VISIBLE : View.GONE);
+            nowPlayBtn.setImageResource(playing ? R.drawable.ic_pause : R.drawable.ic_play);
+            nowPrevBtn.setAlpha(1f);
+            nowNextBtn.setAlpha(1f);
+            nowIdle = false;
+        } catch (Throwable ignored) { }
+    }
+
+    private static int stateRank(PlaybackState ps) {
+        int st = ps == null ? PlaybackState.STATE_NONE : ps.getState();
+        if (st == PlaybackState.STATE_PLAYING || st == PlaybackState.STATE_BUFFERING) return 3;
+        if (st == PlaybackState.STATE_PAUSED) return 2;
+        return 0;
+    }
+
+    /** Keeps only a small scaled copy of the cover (never the app's full-size bitmap). */
+    private void setNowArt(Bitmap src, String pkg) {
+        Bitmap prev = nowArtBmp;
+        nowArtBmp = null;
+        if (src != null && !src.isRecycled() && src.getWidth() > 0 && src.getHeight() > 0) {
+            try {
+                int s = dp(88);
+                nowArtBmp = Bitmap.createScaledBitmap(src, s, s, true);
+                if (nowArtBmp == src) nowArtBmp = src.copy(Bitmap.Config.RGB_565, false);
+            } catch (Throwable ignored) {
+                nowArtBmp = null;
+            }
+        }
+        if (nowArtBmp != null) {
+            nowArt.setPadding(0, 0, 0, 0);
+            nowArt.setScaleType(ImageView.ScaleType.CENTER_CROP);
+            nowArt.setImageBitmap(nowArtBmp);
+        } else {
+            Drawable icon = null;
+            if (pkg != null) {
+                try { icon = getPackageManager().getApplicationIcon(pkg); } catch (Exception ignored) { }
+            }
+            nowArt.setScaleType(ImageView.ScaleType.FIT_CENTER);
+            nowArt.setPadding(dp(18), dp(18), dp(18), dp(18));
+            if (icon != null) nowArt.setImageDrawable(icon);
+            else nowArt.setImageResource(R.drawable.ic_music);
+        }
+        if (prev != null && prev != nowArtBmp && !prev.isRecycled()) prev.recycle();
+    }
+
+    /** Nothing playing: the widget stays, showing the last app used (Play opens it) or a hint. */
+    private void renderIdle() {
+        nowIdle = true;
+        nowMetaDirty = true;
+        nowKey = "idle|" + nowLastPkg;
+        String label = "";
+        if (nowLastPkg != null) {
+            try {
+                label = getPackageManager().getApplicationLabel(
+                        getPackageManager().getApplicationInfo(nowLastPkg, 0)).toString();
+            } catch (Exception e) {
+                nowLastPkg = null; // uninstalled
+            }
+        }
+        if (nowArtBmp != null) {
+            nowArt.setImageDrawable(null);
+            if (!nowArtBmp.isRecycled()) nowArtBmp.recycle();
+            nowArtBmp = null;
+        }
+        setNowArt(null, nowLastPkg);
+        if (nowLastPkg != null) {
+            nowSrc.setText("NOT PLAYING  \u00B7  LAST USED");
+            nowTitle.setText(label);
+            nowSub.setText("Press \u25B6 to open " + label);
+        } else {
+            nowSrc.setText("NOT PLAYING");
+            nowTitle.setText("Nothing playing");
+            nowSub.setText("Hold Back to keep music on");
+        }
+        nowSub.setVisibility(View.VISIBLE);
+        nowPlayBtn.setImageResource(R.drawable.ic_play);
+        nowPrevBtn.setAlpha(0.45f);
+        nowNextBtn.setAlpha(0.45f);
+    }
+
+    /** Idle Play: open the last music app (or All Apps) so you can start something. */
+    private void openLastMediaApp() {
+        if (nowLastPkg != null) {
+            try {
+                PackageManager pm = getPackageManager();
+                Intent i = pm.getLeanbackLaunchIntentForPackage(nowLastPkg);
+                if (i == null) i = pm.getLaunchIntentForPackage(nowLastPkg);
+                if (i != null) {
+                    i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    startActivity(i);
+                    return;
+                }
+            } catch (Exception ignored) { }
+        }
+        showAllAppsDialog();
+    }
+
+    /** Uses the session's own controls when we have them, else a system media key (works without any permission). */
+    private void mediaCommand(int keyCode) {
+        if (nowIdle && nowController == null) {
+            if (keyCode == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE) openLastMediaApp();
+            return; // Prev / Next do nothing while idle
+        }
+        try {
+            MediaController c = nowController;
+            if (c != null) {
+                MediaController.TransportControls tc = c.getTransportControls();
+                if (keyCode == KeyEvent.KEYCODE_MEDIA_NEXT) {
+                    tc.skipToNext();
+                } else if (keyCode == KeyEvent.KEYCODE_MEDIA_PREVIOUS) {
+                    tc.skipToPrevious();
+                } else {
+                    PlaybackState ps = c.getPlaybackState();
+                    if (ps != null && ps.getState() == PlaybackState.STATE_PLAYING) tc.pause();
+                    else tc.play();
+                }
+            } else {
+                AudioManager au = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+                if (au != null) {
+                    au.dispatchMediaKeyEvent(new KeyEvent(KeyEvent.ACTION_DOWN, keyCode));
+                    au.dispatchMediaKeyEvent(new KeyEvent(KeyEvent.ACTION_UP, keyCode));
+                }
+            }
+        } catch (Throwable ignored) { }
+        nowKey = ""; // force the card to redraw with the new state
+        handler.postDelayed(this::refreshNowPlaying, 450L);
+    }
+
+    // =====================================================================================
     // Misc
     // =====================================================================================
 
     private void cleanRam() {
         final List<AppMeta> snapshot = new ArrayList<>(allAppsMeta);
+        // Never cut off background music: keep whatever is playing, plus all music apps while audio is on.
+        final Set<String> keep = new HashSet<>();
+        if (nowPkg != null) keep.add(nowPkg);
+        try {
+            AudioManager au = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+            if (au != null && au.isMusicActive()) keep.addAll(MUSIC_PKGS);
+        } catch (Throwable ignored) { }
         new Thread(() -> {
             try {
                 ActivityManager am = (ActivityManager) getSystemService(Context.ACTIVITY_SERVICE);
                 if (am != null) {
                     String self = getPackageName();
                     for (AppMeta e : snapshot) {
-                        if (!self.equals(e.pkg)) {
+                        if (!self.equals(e.pkg) && !keep.contains(e.pkg)) {
                             try { am.killBackgroundProcesses(e.pkg); } catch (Exception ignored) { }
                         }
                     }

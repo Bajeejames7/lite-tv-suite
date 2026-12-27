@@ -2,6 +2,7 @@ package com.bajee.tvlauncher;
 
 import android.accessibilityservice.AccessibilityService;
 import android.content.BroadcastReceiver;
+import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
@@ -13,6 +14,10 @@ import android.graphics.PixelFormat;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.LayerDrawable;
+import android.media.AudioManager;
+import android.media.session.MediaController;
+import android.media.session.MediaSessionManager;
+import android.media.session.PlaybackState;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
@@ -29,6 +34,8 @@ import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
+
+import java.util.List;
 
 /**
  * Global CH+ / CH- Apple TV Liquid Glass screen brightness controller.
@@ -97,6 +104,19 @@ public class BrightnessKeyService extends AccessibilityService {
     private int level = MAX_LEVEL;
     private float density = 1f;
 
+    /**
+     * The itel/Cultraview TV service force-stops every app playing audio whenever the physical HOME
+     * key is pressed (CtvSourceManager.killAudioLockApp), before any app can intercept it.
+     * So while media plays, holding BACK opens Lite Home directly instead: the app is only
+     * backgrounded, never killed, and keeps playing.
+     */
+    private static final long BACK_HOLD_MS = 550L;
+    private boolean backHeld = false, backLongFired = false;
+    private final Runnable backLongPress = () -> {
+        backLongFired = true;
+        goHomeDirect();
+    };
+
     private final Runnable hidePodPopup = () -> hidePodCard();
 
     private final Runnable hideOsd = () -> {
@@ -109,6 +129,11 @@ public class BrightnessKeyService extends AccessibilityService {
                     }).start();
         }
     };
+
+    /** True while the system has this accessibility service bound and running. */
+    public static boolean isConnected() {
+        return instance != null;
+    }
 
     public static void setLauncherResumed(boolean resumed) {
         launcherResumed = resumed;
@@ -245,6 +270,25 @@ public class BrightnessKeyService extends AccessibilityService {
                 return true;
             }
         }
+        if (code == KeyEvent.KEYCODE_BACK) {
+            if (event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0) {
+                // Only while something is playing and Home isn't already showing: hold BACK = go Home, keep playing.
+                backHeld = !launcherResumed && isAnythingPlaying();
+                backLongFired = false;
+                if (backHeld) handler.postDelayed(backLongPress, BACK_HOLD_MS);
+                return backHeld;
+            }
+            if (!backHeld) return false;
+            if (event.getAction() == KeyEvent.ACTION_UP) {
+                handler.removeCallbacks(backLongPress);
+                backHeld = false;
+                if (!backLongFired) {
+                    // Short press: give the app its normal BACK.
+                    try { performGlobalAction(GLOBAL_ACTION_BACK); } catch (Throwable ignored) { }
+                }
+            }
+            return true;
+        }
         if (code != KeyEvent.KEYCODE_CHANNEL_UP && code != KeyEvent.KEYCODE_CHANNEL_DOWN) {
             return false;
         }
@@ -253,6 +297,40 @@ public class BrightnessKeyService extends AccessibilityService {
             setLevel(level + delta);
         }
         return true;
+    }
+
+    /** Any app with a media session that is playing right now (the Home widget's listener grants access). */
+    private boolean isAnythingPlaying() {
+        try {
+            // Session state first: Spotify plays via AAudio, which isMusicActive() misses.
+            AudioManager au = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+            boolean musicActive = au != null && au.isMusicActive();
+            MediaSessionManager msm = (MediaSessionManager) getSystemService(Context.MEDIA_SESSION_SERVICE);
+            if (msm == null) return musicActive;
+            List<MediaController> list = msm.getActiveSessions(new ComponentName(this, MediaListener.class));
+            if (list == null) return musicActive;
+            for (MediaController mc : list) {
+                if (mc == null || "com.android.bluetooth".equals(mc.getPackageName())) continue;
+                PlaybackState ps = mc.getPlaybackState();
+                int st = ps == null ? PlaybackState.STATE_NONE : ps.getState();
+                if (st == PlaybackState.STATE_PLAYING || st == PlaybackState.STATE_BUFFERING) return true;
+            }
+            return musicActive;
+        } catch (Throwable ignored) { }
+        return false;
+    }
+
+    private boolean goHomeDirect() {
+        try {
+            Intent home = new Intent(Intent.ACTION_MAIN)
+                    .addCategory(Intent.CATEGORY_HOME)
+                    .setComponent(new ComponentName(this, LauncherActivity.class))
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED);
+            startActivity(home);
+            return true;
+        } catch (Throwable t) {
+            return false;
+        }
     }
 
     private void setLevel(int next) {
