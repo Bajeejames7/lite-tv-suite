@@ -2,10 +2,12 @@ package com.bajee.stagelauncher;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.BroadcastReceiver;
 import android.content.ComponentCallbacks2;
 import android.content.Context;
 import android.content.DialogInterface;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
@@ -151,6 +153,14 @@ public class StageActivity extends Activity implements StageDataHub.Listener {
     private long lastRepeatStepAt = 0L;
     private boolean isResumed = false;
     private boolean stoppedSinceResume = true;
+    private boolean stateQueryRegistered = false;
+
+    private final BroadcastReceiver stateQueryReceiver = new BroadcastReceiver() {
+        @Override
+        public void onReceive(Context context, Intent intent) {
+            com.bajee.stagelauncher.svc.BrightnessKeyService.setLauncherResumed(StageActivity.this, isResumed);
+        }
+    };
     private int swallowUpKey = -1;
     private int consecutiveStageUps = 0;
     private boolean usbKnown = false;
@@ -262,6 +272,16 @@ public class StageActivity extends Activity implements StageDataHub.Listener {
         updateClocks();
         refreshNowPlayingHeader();
 
+        try {
+            IntentFilter qf = new IntentFilter(com.bajee.stagelauncher.svc.BrightnessKeyService.ACTION_QUERY_LAUNCHER_STATE);
+            if (Build.VERSION.SDK_INT >= 33) {
+                registerReceiver(stateQueryReceiver, qf, Context.RECEIVER_NOT_EXPORTED);
+            } else {
+                registerReceiver(stateQueryReceiver, qf);
+            }
+            stateQueryRegistered = true;
+        } catch (Throwable ignored) { }
+
         if (getIntent() != null && getIntent().getBooleanExtra("start_ambient", false)) {
             enterAmbientClock(true);
         }
@@ -280,7 +300,10 @@ public class StageActivity extends Activity implements StageDataHub.Listener {
         dismissActiveDialog();
         if (quickMenuOverlay != null && quickMenuOverlay.isOpen()) quickMenuOverlay.close();
         if (allAppsDrawer != null && allAppsDrawer.isOpen()) allAppsDrawer.close();
-        if (ambientOverlay != null && ambientOverlay.isAmbientVisible()) ambientOverlay.dismiss();
+        if (ambientOverlay != null && ambientOverlay.isAmbientVisible()) {
+            handler.removeCallbacks(ambientSlideTicker);
+            ambientOverlay.dismiss();
+        }
         if (header != null) header.clearHeaderFocus();
         if (wasOnScreen && dockView != null && dockView.getItemCount() > 0 && dockView.getSelectedIndex() != 0) {
             dockView.selectIndex(0, true);
@@ -330,6 +353,7 @@ public class StageActivity extends Activity implements StageDataHub.Listener {
         isResumed = false;
         handler.removeCallbacks(minuteClockTicker);
         handler.removeCallbacks(idleAmbientRunnable);
+        handler.removeCallbacks(ambientSlideTicker);
         super.onPause();
     }
 
@@ -337,12 +361,17 @@ public class StageActivity extends Activity implements StageDataHub.Listener {
     protected void onStop() {
         super.onStop();
         stoppedSinceResume = true;
+        handler.removeCallbacks(ambientSlideTicker);
+        slideLoading = false;
         try {
             if (dataHub != null) dataHub.stop();
         } catch (Throwable ignored) { }
         if (liveStats != null) liveStats.stop();
         if (header != null) header.releaseBitmaps();
-        if (ambientOverlay != null && !ambientOverlay.isAmbientVisible()) {
+        if (ambientOverlay != null) {
+            if (ambientOverlay.isAmbientVisible()) {
+                ambientOverlay.dismissImmediate();
+            }
             ambientOverlay.releaseBitmap();
         }
         MaliBitmapLoader.get(this).trimMemory();
@@ -350,6 +379,10 @@ public class StageActivity extends Activity implements StageDataHub.Listener {
 
     @Override
     protected void onDestroy() {
+        if (stateQueryRegistered) {
+            try { unregisterReceiver(stateQueryReceiver); } catch (Throwable ignored) { }
+            stateQueryRegistered = false;
+        }
         handler.removeCallbacksAndMessages(null);
         dismissActiveDialog();
         if (liveStats != null) liveStats.shutdown();
@@ -1365,6 +1398,7 @@ public class StageActivity extends Activity implements StageDataHub.Listener {
         // 1. Ambient clock: any key wakes
         if (ambientOverlay != null && ambientOverlay.isAmbientVisible()) {
             if (action == KeyEvent.ACTION_DOWN) {
+                handler.removeCallbacks(ambientSlideTicker);
                 ambientOverlay.dismiss();
                 swallowUpKey = keyCode;
             }

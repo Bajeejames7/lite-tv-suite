@@ -75,9 +75,11 @@ public class BrightnessKeyService extends AccessibilityService {
 
     private int bootRedirects = 0;
     private long lastBootRedirectAt = 0L;
+    private String lastForegroundPkg = "";
 
     private View dimView;
     private boolean dimAttached = false;
+    private int dimRetryCount = 0;
 
     private FrameLayout osdRoot;
     private View osdFill;
@@ -153,6 +155,7 @@ public class BrightnessKeyService extends AccessibilityService {
     }
 
     public static final String ACTION_LAUNCHER_STATE = "com.bajee.stagelauncher.LAUNCHER_STATE";
+    public static final String ACTION_QUERY_LAUNCHER_STATE = "com.bajee.stagelauncher.QUERY_LAUNCHER_STATE";
 
     public static void setLauncherResumed(Context ctx, boolean resumed) {
         launcherResumed = resumed;
@@ -210,6 +213,8 @@ public class BrightnessKeyService extends AccessibilityService {
             } else {
                 registerReceiver(launcherStateReceiver, lf);
             }
+            // Ask StageActivity (main process) for its live resumed state in case it resumed before :keys bound
+            sendBroadcast(new Intent(ACTION_QUERY_LAUNCHER_STATE).setPackage(getPackageName()));
         } catch (Throwable ignored) { }
         wm = (WindowManager) getSystemService(WINDOW_SERVICE);
         prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
@@ -251,11 +256,12 @@ public class BrightnessKeyService extends AccessibilityService {
             } catch (Throwable ignored) { }
         }
 
-        // Safe cold-boot guard: if TV firmware pops stock itel/Zeasn on top after power-on,
-        // press Home once so the user's chosen default launcher stays in front (zero system mods).
+        // Safe cold-boot guard: only redirect if stock itel/Zeasn launcher actually took foreground;
+        // never fire blind HOME presses when StageActivity, HDMI (livetv), or a user app is in front.
         if (SystemClock.elapsedRealtime() < BOOT_GUARD_WINDOW_MS) {
             handler.postDelayed(() -> {
-                if (!launcherResumed && SystemClock.elapsedRealtime() < BOOT_GUARD_WINDOW_MS && isSelfDefaultHome()) {
+                if (!launcherResumed && STOCK_LAUNCHER_PKG.equals(lastForegroundPkg)
+                        && SystemClock.elapsedRealtime() < BOOT_GUARD_WINDOW_MS && isSelfDefaultHome()) {
                     triggerBootHomeReturn();
                 }
             }, 6000L);
@@ -265,10 +271,23 @@ public class BrightnessKeyService extends AccessibilityService {
     @Override
     public void onAccessibilityEvent(AccessibilityEvent event) {
         if (event == null || event.getEventType() != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) return;
+        CharSequence pkgCs = event.getPackageName();
+        if (pkgCs != null) {
+            String p = pkgCs.toString();
+            if (getPackageName().equals(p)) {
+                CharSequence cls = event.getClassName();
+                if (cls != null && StageActivity.class.getName().contentEquals(cls)) {
+                    lastForegroundPkg = p;
+                    launcherResumed = true;
+                }
+            } else if (!"android".equals(p) && !"com.android.systemui".equals(p)
+                    && !p.contains("inputmethod") && !"com.google.android.leanback.ime".equals(p)) {
+                lastForegroundPkg = p;
+            }
+        }
         // Only active during the cold-boot window; zero overhead afterwards and never traps manual launches.
         if (SystemClock.elapsedRealtime() >= BOOT_GUARD_WINDOW_MS || bootRedirects >= 3) return;
-        CharSequence pkg = event.getPackageName();
-        if (pkg != null && STOCK_LAUNCHER_PKG.contentEquals(pkg) && isSelfDefaultHome()) {
+        if (pkgCs != null && STOCK_LAUNCHER_PKG.contentEquals(pkgCs) && isSelfDefaultHome()) {
             triggerBootHomeReturn();
         }
     }
@@ -427,7 +446,14 @@ public class BrightnessKeyService extends AccessibilityService {
         try {
             wm.addView(dimView, lp);
             dimAttached = true;
-        } catch (Throwable ignored) { }
+            dimRetryCount = 0;
+        } catch (Throwable ignored) {
+            dimView = null;
+            if (dimRetryCount < 4) {
+                dimRetryCount++;
+                handler.postDelayed(this::applyDim, 1000L);
+            }
+        }
     }
 
     private void ensureOsdView() {
@@ -633,6 +659,7 @@ public class BrightnessKeyService extends AccessibilityService {
             previewReceiverRegistered = false;
         }
         handler.removeCallbacksAndMessages(null);
+        dimRetryCount = 0;
         if (wm != null) {
             if (dimAttached && dimView != null) {
                 try { wm.removeView(dimView); } catch (Throwable ignored) { }

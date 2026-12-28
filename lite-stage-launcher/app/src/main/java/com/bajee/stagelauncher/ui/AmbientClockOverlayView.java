@@ -199,11 +199,12 @@ public final class AmbientClockOverlayView extends FrameLayout {
         slideView.setImageBitmap(bmp);
         slideView.setAlpha(0f);
         boolean zoomIn = (slideCount++ & 1) == 0;
-        float from = zoomIn ? 1.0f : 1.06f;
-        float to = zoomIn ? 1.06f : 1.0f;
+        float from = zoomIn ? 1.0f : 1.035f;
+        float to = zoomIn ? 1.035f : 1.0f;
         slideView.setScaleX(from);
         slideView.setScaleY(from);
-        slideView.animate().alpha(1f).setDuration(1400L).setInterpolator(UiScale.SOFT_EASE)
+        // Settle cleanly with the crossfade (1.4s) so Mali-400 drops to 0% idle CPU/GPU between photos
+        slideView.animate().alpha(1f).scaleX(to).scaleY(to).setDuration(1400L).setInterpolator(UiScale.SOFT_EASE)
                 .withEndAction(new Runnable() {
                     @Override
                     public void run() {
@@ -216,13 +217,6 @@ public final class AmbientClockOverlayView extends FrameLayout {
                         }
                     }
                 }).start();
-        // slow drift: one long property animation per photo, nothing drawn by us per frame
-        slideDrift = android.animation.ObjectAnimator.ofPropertyValuesHolder(slideView,
-                android.animation.PropertyValuesHolder.ofFloat(SCALE_X, from, to),
-                android.animation.PropertyValuesHolder.ofFloat(SCALE_Y, from, to));
-        slideDrift.setDuration(SLIDE_DRIFT_MS);
-        slideDrift.setInterpolator(new android.view.animation.LinearInterpolator());
-        slideDrift.start();
     }
 
     private void releaseSlides() {
@@ -238,6 +232,14 @@ public final class AmbientClockOverlayView extends FrameLayout {
         prevSlide = null;
         aerialBackdrop.setScaleX(1f);
         aerialBackdrop.setScaleY(1f);
+    }
+
+    public void dismissImmediate() {
+        active = false;
+        animate().cancel();
+        setAlpha(0f);
+        setVisibility(GONE);
+        releaseSlides();
     }
 
     public void dismiss() {

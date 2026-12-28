@@ -40,6 +40,7 @@ public final class A11yWatchdog {
     private static final String OLD_SHORT_ID = "com.bajee.tvlauncher/.BrightnessKeyService";
     private static final String OLD_FULL_ID = "com.bajee.tvlauncher/com.bajee.tvlauncher.BrightnessKeyService";
 
+    private static final long BOOT_GRACE_MS = 35_000L;    // let cold boot settle before touching a11y settings
     private static final long START_GRACE_MS = 12_000L;   // let the system bind on its own first
     private static final long REBIND_EVERY_MS = 45_000L;  // step 1 at most this often
     private static final long RESTART_AFTER_MS = 25_000L; // unbound this long after step 1 -> step 2
@@ -88,7 +89,7 @@ public final class A11yWatchdog {
     public static void check(Context ctx) {
         final Context app = ctx.getApplicationContext();
         long now = SystemClock.elapsedRealtime();
-        if (now - PROCESS_START < START_GRACE_MS) return;
+        if (now < BOOT_GRACE_MS || now - PROCESS_START < START_GRACE_MS) return;
         if (isBound(app)) return;
 
         final String pkg = app.getPackageName();
