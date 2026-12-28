@@ -238,7 +238,7 @@ public class LauncherActivity extends Activity {
         public void run() {
             updateClockAndGreeting();
             refreshNowPlaying();
-            if (!BrightnessKeyService.isConnected()) ensureBrightnessServiceEnabled();
+            ensureBrightnessServiceEnabled();
             if (statsView != null) statsView.refreshStats();
             refreshUsbState(true);
             maybeAutoRotateWallpaper();
@@ -255,46 +255,10 @@ public class LauncherActivity extends Activity {
     };
 
     private ContentObserver a11yObserver;
-    private long lastA11yRebindAt = 0L;
-    private final long createdAt = SystemClock.elapsedRealtime();
 
-    /** Self-heals CH+/CH- BrightnessKeyService if the TV firmware resets enabled_accessibility_services on wake/boot. */
+    /** Self-heals CH+/CH- BrightnessKeyService; shared with MediaListener's background watchdog. */
     private void ensureBrightnessServiceEnabled() {
-        try {
-            String target = getPackageName() + "/.BrightnessKeyService";
-            String cur = Settings.Secure.getString(getContentResolver(), Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES);
-            String full = getPackageName() + "/" + getPackageName() + ".BrightnessKeyService";
-            if (cur != null && (cur.contains(target) || cur.contains(full))) {
-                // Listed but not bound (Android doesn't rebind after an app update):
-                // drop our entry, then ALWAYS put it back 700 ms later.
-                long now = SystemClock.elapsedRealtime();
-                if (!BrightnessKeyService.isConnected() && now - createdAt > 8000L
-                        && now - lastA11yRebindAt > 60000L) {
-                    lastA11yRebindAt = now;
-                    final String original = cur;
-                    StringBuilder sb = new StringBuilder();
-                    for (String part : cur.split(":")) {
-                        if (part.isEmpty() || part.equals(target) || part.equals(full)) continue;
-                        if (sb.length() > 0) sb.append(':');
-                        sb.append(part);
-                    }
-                    try {
-                        Settings.Secure.putString(getContentResolver(), Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES, sb.toString());
-                    } finally {
-                        handler.postDelayed(() -> {
-                            try {
-                                Settings.Secure.putString(getContentResolver(), Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES, original);
-                                Settings.Secure.putInt(getContentResolver(), Settings.Secure.ACCESSIBILITY_ENABLED, 1);
-                            } catch (Throwable ignored) { }
-                        }, 700L);
-                    }
-                }
-                return;
-            }
-            String next = (cur == null || cur.trim().isEmpty()) ? target : (cur.trim() + ":" + target);
-            Settings.Secure.putString(getContentResolver(), Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES, next);
-            Settings.Secure.putInt(getContentResolver(), Settings.Secure.ACCESSIBILITY_ENABLED, 1);
-        } catch (Throwable ignored) { }
+        try { A11yWatchdog.check(this); } catch (Throwable ignored) { }
     }
 
     private final BroadcastReceiver pkgReceiver = new BroadcastReceiver() {
