@@ -58,6 +58,11 @@ public final class AllAppsDrawerView extends FrameLayout {
     private final TextView[] tabViews = new TextView[TAB_NAMES.length];
     private final TextView classicExitBtn;
     private final DrawerAppTile[][] gridTiles = new DrawerAppTile[VISIBLE_ROWS][COLS];
+    private final LiquidGlass.GlassDrawable[] tabIdleBg = new LiquidGlass.GlassDrawable[TAB_NAMES.length];
+    private final LiquidGlass.GlassDrawable[] tabActiveBg = new LiquidGlass.GlassDrawable[TAB_NAMES.length];
+    private final LiquidGlass.GlassDrawable[] tabFocusBg = new LiquidGlass.GlassDrawable[TAB_NAMES.length];
+    private LiquidGlass.GlassDrawable exitIdleBg;
+    private LiquidGlass.GlassDrawable exitFocusBg;
 
     private final List<StageModels.InstalledApp> allApps = new ArrayList<StageModels.InstalledApp>();
     private final List<StageModels.InstalledApp> filteredApps = new ArrayList<StageModels.InstalledApp>();
@@ -79,7 +84,9 @@ public final class AllAppsDrawerView extends FrameLayout {
         setAlpha(0f);
 
         FrameLayout sheet = new FrameLayout(ctx);
-        sheet.setBackground(ui.roundedBox(26f, 0xF5111621, 1.2f, 0x2EFFFFFF));
+        sheet.setBackground(LiquidGlass.surface(ui, 26f, 0.86f, 0.04f, true));
+        sheet.setClipChildren(false);
+        sheet.setClipToPadding(false);
         int pad = ui.s(28f);
         sheet.setPadding(pad, ui.s(24f), pad, ui.s(22f));
         LayoutParams slp = new LayoutParams(ui.s(1060f), ui.s(596f), Gravity.CENTER);
@@ -129,7 +136,15 @@ public final class AllAppsDrawerView extends FrameLayout {
         trLp.topMargin = ui.s(14f);
         col.addView(tabsRow, trLp);
 
+        tabsRow.setClipChildren(false);
+        headerRow.setClipChildren(false);
+        exitIdleBg = LiquidGlass.tinted(ui, 19f, 0xFFFA114F);
+        exitIdleBg.painter().glow(false);
+        exitFocusBg = LiquidGlass.tinted(ui, 19f, 0xFFFF6B8E);
         for (int i = 0; i < TAB_NAMES.length; i++) {
+            tabIdleBg[i] = null;
+            tabActiveBg[i] = LiquidGlass.card(ui, 18f);
+            tabFocusBg[i] = LiquidGlass.tinted(ui, 18f, LiquidGlass.ICE);
             TextView tab = new TextView(ctx);
             tab.setText(TAB_NAMES[i]);
             tab.setGravity(Gravity.CENTER);
@@ -426,16 +441,14 @@ public final class AllAppsDrawerView extends FrameLayout {
         for (int i = 0; i < TAB_NAMES.length; i++) {
             boolean tabFocused = focusInTopBar && topBarCol == i;
             boolean tabActive = activeTab == i;
-            int bg = tabFocused ? 0xFFF2C138 : (tabActive ? 0x33FFFFFF : 0x16FFFFFF);
-            int fg = tabFocused ? 0xFF0C0F16 : (tabActive ? Color.WHITE : 0xB5FFFFFF);
-            tabViews[i].setBackground(ui.roundedBox(18f, bg, tabActive && !tabFocused ? 1f : 0f, 0x44FFFFFF));
+            int fg = tabFocused || tabActive ? Color.WHITE : 0xB5FFFFFF;
+            tabViews[i].setBackground(tabFocused ? tabFocusBg[i] : (tabActive ? tabActiveBg[i] : null));
             tabViews[i].setTextColor(fg);
         }
 
         boolean exitFocused = focusInTopBar && topBarCol == TAB_NAMES.length;
-        classicExitBtn.setBackground(ui.roundedBox(19f, exitFocused ? 0xFFF2C138 : 0x26FA114F,
-                exitFocused ? 0f : 1.2f, 0x66FA114F));
-        classicExitBtn.setTextColor(exitFocused ? 0xFF0C0F16 : 0xFFFFD6E0);
+        classicExitBtn.setBackground(exitFocused ? exitFocusBg : exitIdleBg);
+        classicExitBtn.setTextColor(exitFocused ? Color.WHITE : 0xFFFFD6E0);
 
         int total = filteredApps.size();
         int totalRows = Math.max(1, (total + COLS - 1) / COLS);
@@ -463,6 +476,13 @@ public final class AllAppsDrawerView extends FrameLayout {
         }
     }
 
+    private static final java.util.concurrent.ExecutorService TILE_BAKER =
+            java.util.concurrent.Executors.newSingleThreadExecutor();
+    private static final android.os.Handler TILE_MAIN = new android.os.Handler(android.os.Looper.getMainLooper());
+
+    private static final Typeface TF_BOLD = Typeface.create("sans-serif", Typeface.BOLD);
+    private static final Typeface TF_REG = Typeface.create("sans-serif", Typeface.NORMAL);
+
     private static final class DrawerAppTile extends LinearLayout {
         private final UiScale ui;
         private final FrameLayout bannerBox;
@@ -477,6 +497,9 @@ public final class AllAppsDrawerView extends FrameLayout {
             setClipChildren(false);
 
             bannerBox = new FrameLayout(ctx);
+            bannerBox.setClipChildren(false);
+            idleRim = LiquidGlass.rim(ui, 14f);
+            focusRim = LiquidGlass.focusFrame(ui, 14f, LiquidGlass.ICE);
             addView(bannerBox, new LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f));
 
             bannerImg = new ImageView(ctx);
@@ -485,8 +508,7 @@ public final class AllAppsDrawerView extends FrameLayout {
                     FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
 
             focusRing = new View(ctx);
-            focusRing.setBackground(ui.roundedBox(14f, 0x00000000, 2.5f, 0xFFF2C138));
-            focusRing.setVisibility(GONE);
+            focusRing.setBackground(idleRim);
             bannerBox.addView(focusRing, new FrameLayout.LayoutParams(
                     FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
 
@@ -501,16 +523,53 @@ public final class AllAppsDrawerView extends FrameLayout {
             addView(labelView, llp);
         }
 
-        void bind(StageModels.InstalledApp app, int wPx, int hPx, int radPx) {
-            Bitmap bmp = DockIconFactory.getWideAppBanner(getContext(), app.packageName, app.label, wPx, hPx, radPx);
-            bannerImg.setImageBitmap(bmp);
+        private final LiquidGlass.GlassDrawable idleRim;
+        private final LiquidGlass.GlassDrawable focusRim;
+        private String boundKey;
+
+        /** Cache hit shows at once; a miss bakes on a background thread (no UI-thread PackageManager work). */
+        void bind(final StageModels.InstalledApp app, final int wPx, final int hPx, final int radPx) {
             labelView.setText(app.label != null ? app.label : app.packageName);
+            final String key = (app.packageName != null ? app.packageName : app.label) + "@" + wPx;
+            if (key.equals(boundKey) && bannerImg.getDrawable() != null) return;
+            boundKey = key;
+            Bitmap hit = DockIconFactory.peekWideAppBanner(app.packageName, app.label, wPx, hPx);
+            if (hit != null) {
+                bannerImg.setImageBitmap(hit);
+                return;
+            }
+            bannerImg.setImageDrawable(null);
+            final Context appCtx = getContext().getApplicationContext();
+            TILE_BAKER.execute(new Runnable() {
+                @Override
+                public void run() {
+                    Bitmap b = null;
+                    try {
+                        b = DockIconFactory.getWideAppBanner(appCtx, app.packageName, app.label, wPx, hPx, radPx);
+                    } catch (Throwable ignored) { }
+                    final Bitmap result = b;
+                    TILE_MAIN.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            if (result != null && !result.isRecycled() && key.equals(boundKey)) {
+                                bannerImg.setImageBitmap(result);
+                                bannerImg.setAlpha(0f);
+                                bannerImg.animate().alpha(1f).setDuration(180L).start();
+                            }
+                        }
+                    });
+                }
+            });
         }
 
         void setTileFocused(boolean focused) {
-            focusRing.setVisibility(focused ? VISIBLE : GONE);
-            labelView.setTextColor(focused ? 0xFFF2C138 : 0xCCFFFFFF);
-            labelView.setTypeface(Typeface.create("sans-serif", focused ? Typeface.BOLD : Typeface.NORMAL));
+            if (focused && boundKey != null) {
+                String pkg = boundKey.substring(0, Math.max(0, boundKey.lastIndexOf('@')));
+                focusRim.setTint(LiquidGlass.glassTint(DockIconFactory.peekAppAccent(pkg, LiquidGlass.ICE)));
+            }
+            focusRing.setBackground(focused ? focusRim : idleRim);
+            labelView.setTextColor(focused ? Color.WHITE : 0xCCFFFFFF);
+            labelView.setTypeface(focused ? TF_BOLD : TF_REG);
             float target = focused ? 1.045f : 1.0f;
             if (Math.abs(bannerBox.getScaleX() - target) > 0.005f) {
                 bannerBox.animate().scaleX(target).scaleY(target).setDuration(130L).setInterpolator(UiScale.EASE_OUT).start();

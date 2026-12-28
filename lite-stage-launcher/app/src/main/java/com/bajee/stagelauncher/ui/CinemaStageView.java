@@ -309,11 +309,16 @@ public final class CinemaStageView extends FrameLayout {
         if (item.rating > 0.1) {
             sb.append("\u2605 ").append(String.format(Locale.US, "%.1f", item.rating));
         }
-        int mins = item.runtimeMinutes > 0 ? item.runtimeMinutes : ("tv".equalsIgnoreCase(item.mediaType) ? 52 : 118);
-        Calendar cal = Calendar.getInstance();
-        cal.add(Calendar.MINUTE, mins);
-        if (sb.length() > 0) sb.append("  \u00B7  ");
-        sb.append("\u23F1 Ends at ").append(timeFmt.format(cal.getTime()));
+        if (item.runtimeMinutes > 0) {
+            // Only real runtimes: a guessed length would show the same fake end time on every title.
+            Calendar cal = Calendar.getInstance();
+            cal.add(Calendar.MINUTE, item.runtimeMinutes);
+            if (sb.length() > 0) sb.append("  \u00B7  ");
+            sb.append("\u23F1 Ends at ").append(timeFmt.format(cal.getTime()));
+        } else {
+            if (sb.length() > 0) sb.append("  \u00B7  ");
+            sb.append("tv".equalsIgnoreCase(item.mediaType) ? "Series" : "Movie");
+        }
         return sb.toString();
     }
 
@@ -412,20 +417,41 @@ public final class CinemaStageView extends FrameLayout {
         boolean p0 = (focusZone == ZONE_PILLS && focusCol == 0);
         boolean p1 = (focusZone == ZONE_PILLS && focusCol == 1);
 
-        primaryPill.setBackground(ui.roundedBox(21f, p0 ? 0xFFF2C138 : 0xF5FFFFFF, 0f, 0));
+        int tint = focusTint();
+        if (primaryIdleBg == null) {
+            primaryIdleBg = LiquidGlass.solidPill(ui, 21f, 0xF7FFFFFF, tint, false);
+            primaryFocusBg = LiquidGlass.solidPill(ui, 21f, 0xFFFFFFFF, tint, true);
+            metaIdleBg = LiquidGlass.surface(ui, 21f, 0.58f, 0.24f, true);
+            metaFocusBg = LiquidGlass.tinted(ui, 21f, tint);
+        }
+        primaryFocusBg.setTint(tint);
+        metaFocusBg.setTint(tint);
+        primaryPill.setBackground(p0 ? primaryFocusBg : primaryIdleBg);
         primaryPill.setTextColor(0xFF0C0F15);
-        animateScale(primaryPill, p0 ? 1.055f : 1.0f);
+        animateScale(primaryPill, p0 ? 1.06f : 1.0f);
 
-        metaPill.setBackground(ui.roundedBox(21f, p1 ? 0xD0262F42 : 0x92161B24,
-                p1 ? 1.8f : 1.0f, p1 ? 0xFFFFFFFF : 0x2EFFFFFF));
+        metaPill.setBackground(p1 ? metaFocusBg : metaIdleBg);
         metaPill.setTextColor(Color.WHITE);
-        animateScale(metaPill, p1 ? 1.05f : 1.0f);
+        animateScale(metaPill, p1 ? 1.06f : 1.0f);
 
         for (int i = 0; i < shelfCards.size(); i++) {
+            shelfCards.get(i).setFocusTint(tint);
             boolean focused = (focusZone == ZONE_SHELF && focusCol == i);
             boolean selected = (activeHeroIndex == i);
             shelfCards.get(i).setFocusState(focused, selected);
         }
+    }
+
+    private LiquidGlass.GlassDrawable primaryIdleBg;
+    private LiquidGlass.GlassDrawable primaryFocusBg;
+    private LiquidGlass.GlassDrawable metaIdleBg;
+    private LiquidGlass.GlassDrawable metaFocusBg;
+
+    /** Glass tint for focus = the selected app's own icon colour (falls back to its wash tint). */
+    private int focusTint() {
+        if (currentDockItem == null) return LiquidGlass.ICE;
+        int fb = currentDockItem.primaryTint != 0 ? currentDockItem.primaryTint : LiquidGlass.ICE;
+        return LiquidGlass.glassTint(DockIconFactory.peekDockAccent(currentDockItem, fb));
     }
 
     private static void animateScale(View v, float target) {
@@ -447,7 +473,12 @@ public final class CinemaStageView extends FrameLayout {
         ShelfCardView(Context ctx, UiScale ui) {
             super(ctx);
             this.ui = ui;
-            setBackground(ui.roundedBox(11f, 0xFF161B26, 1f, 0x22FFFFFF));
+            setClipChildren(false);
+            setBackground(ui.roundedBox(11f, 0xFF161B26, 0f, 0));
+            idleRim = LiquidGlass.rim(ui, 11f);
+            activeRim = LiquidGlass.surface(ui, 11f, 0.5f, 0.2f, false);
+            activeRim.painter().bodyScale(0f);
+            focusRim = LiquidGlass.focusFrame(ui, 11f, LiquidGlass.ICE);
 
             thumbView = new ImageView(ctx);
             thumbView.setScaleType(ImageView.ScaleType.FIT_XY);
@@ -465,7 +496,7 @@ public final class CinemaStageView extends FrameLayout {
             addView(titleView, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT, Gravity.BOTTOM));
 
             borderOverlay = new View(ctx);
-            borderOverlay.setVisibility(GONE);
+            borderOverlay.setBackground(idleRim);
             addView(borderOverlay, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
         }
 
@@ -496,17 +527,24 @@ public final class CinemaStageView extends FrameLayout {
             }
         }
 
+        private final LiquidGlass.GlassDrawable idleRim;
+        private final LiquidGlass.GlassDrawable activeRim;
+        private final LiquidGlass.GlassDrawable focusRim;
+
+        void setFocusTint(int tint) {
+            focusRim.setTint(tint);
+        }
+
         void setFocusState(boolean dpadFocused, boolean activeHero) {
             if (dpadFocused) {
-                borderOverlay.setVisibility(VISIBLE);
-                borderOverlay.setBackground(ui.roundedBox(11f, 0x00000000, 2.4f, 0xFFF2C138));
+                borderOverlay.setBackground(focusRim);
                 animateScale(this, 1.06f);
             } else if (activeHero) {
-                borderOverlay.setVisibility(VISIBLE);
-                borderOverlay.setBackground(ui.roundedBox(11f, 0x00000000, 1.4f, 0x66FFFFFF));
+                // the card whose art is the hero backdrop keeps the bright specular glass rim
+                borderOverlay.setBackground(activeRim);
                 animateScale(this, 1.0f);
             } else {
-                borderOverlay.setVisibility(GONE);
+                borderOverlay.setBackground(idleRim);
                 animateScale(this, 1.0f);
             }
         }

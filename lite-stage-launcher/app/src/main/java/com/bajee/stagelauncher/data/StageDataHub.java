@@ -13,6 +13,7 @@ import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
 import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.media.AudioManager;
 import android.media.MediaMetadata;
 import android.media.session.MediaController;
@@ -242,6 +243,23 @@ public final class StageDataHub {
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final SharedPreferences stagePrefs;
     private final ExecutorService netExecutor;
+    /** Own lane for Now Playing art + snapshots so slow feed downloads never delay them. */
+    private final ExecutorService mediaExecutor = Executors.newSingleThreadExecutor(new ThreadFactory() {
+        @Override
+        public Thread newThread(final Runnable r) {
+            Thread t = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND);
+                    } catch (Throwable ignored) { }
+                    r.run();
+                }
+            }, "stage-media");
+            t.setDaemon(true);
+            return t;
+        }
+    });
 
     private final Object lock = new Object();
     private List<InstalledApp> installedApps = new ArrayList<InstalledApp>();
@@ -268,6 +286,12 @@ public final class StageDataHub {
     private volatile String mediaArtist = "";
     private volatile String mediaPkg = "";
     private volatile Bitmap mediaArtBitmap = null;
+    /** True when mediaArtBitmap is the playing app's icon art (the session gave no cover). */
+    private volatile boolean mediaArtIsFallback = false;
+    /** pkg|title the current mediaArtBitmap belongs to, so art never leaks between apps/tracks. */
+    private volatile String mediaArtTrackKey = "";
+    private int lastRawArtId = 0;
+    private String pendingArtKey = "";
     private long lastMediaPlayingUptime = 0L;
     private boolean sessionListenerRegistered = false;
     private boolean receiversRegistered = false;
@@ -313,8 +337,7 @@ public final class StageDataHub {
                 @Override
                 public void onActiveSessionsChanged(List<MediaController> controllers) {
                     bindBestMediaController(controllers);
-                    updateSystemSnapshotInternal(true);
-                    notifyDataUpdatedDebounced();
+                    snapshotAsyncThenNotify();
                 }
             };
 
@@ -322,23 +345,21 @@ public final class StageDataHub {
         @Override
         public void onPlaybackStateChanged(PlaybackState state) {
             readControllerState(activeController, false);
-            updateSystemSnapshotInternal(true);
-            notifyDataUpdatedDebounced();
+            snapshotAsyncThenNotify();
         }
 
         @Override
         public void onMetadataChanged(MediaMetadata metadata) {
             readControllerState(activeController, true);
-            updateSystemSnapshotInternal(true);
-            notifyDataUpdatedDebounced();
+            snapshotAsyncThenNotify();
         }
 
         @Override
         public void onSessionDestroyed() {
             detachActiveController();
+            clearMediaState();
             syncMediaSessions();
-            updateSystemSnapshotInternal(true);
-            notifyDataUpdatedDebounced();
+            snapshotAsyncThenNotify();
         }
     };
 
@@ -468,7 +489,31 @@ public final class StageDataHub {
                 return new ArrayList<CinemaItem>(items);
             }
             List<CinemaItem> fallback = cinemaByDock.get("vidbox");
-            return fallback != null ? new ArrayList<CinemaItem>(fallback) : new ArrayList<CinemaItem>();
+            if (fallback == null || fallback.isEmpty()) return new ArrayList<CinemaItem>();
+            // Borrowed titles are re-labelled and re-targeted to this app, so a Netflix stage
+            // never says "Vidbox TV" or opens Vidbox when OK is pressed.
+            String[] app = cinemaAppFor(key);
+            if (app == null || "vidbox".equals(key)) return new ArrayList<CinemaItem>(fallback);
+            List<CinemaItem> out = new ArrayList<CinemaItem>(fallback.size());
+            for (int i = 0; i < fallback.size(); i++) {
+                out.add(retargetItem(fallback.get(i), app[1] + " \u00B7 Popular \u00B7 #" + (i + 1), app[0]));
+            }
+            return out;
+        }
+    }
+
+    /** {package, label} of a cinema dock id, or null. */
+    private static String[] cinemaAppFor(String id) {
+        switch (id) {
+            case "netflix": return new String[] { "com.netflix.mediaclient", "Netflix" };
+            case "moviebox": return new String[] { "com.community.mbox.tv", "MovieBox" };
+            case "prime": return new String[] { "com.amazon.amazonvideo.livingroom", "Prime Video" };
+            case "disney": return new String[] { "com.disney.disneyplus", "Disney+" };
+            case "appletv": return new String[] { "com.apple.atve.androidtv.appletv", "Apple TV" };
+            case "stremio": return new String[] { "com.stremio.one", "Stremio" };
+            case "plex": return new String[] { "com.plexapp.android", "Plex" };
+            case "vidbox": return new String[] { "com.vidbox.tv", "Vidbox TV" };
+            default: return null;
         }
     }
 
@@ -690,8 +735,56 @@ public final class StageDataHub {
     // Now Playing extras for the header widget
     // =========================================================================================
 
+    /** Art of the current session: its cover, or the playing app's icon art when it has none. */
     public Bitmap getNowPlayingArt() {
         return mediaArtBitmap;
+    }
+
+    /** Only a real cover from the session (null when the art would just be the app icon). */
+    public Bitmap getNowPlayingSessionArt() {
+        return mediaArtIsFallback ? null : mediaArtBitmap;
+    }
+
+    /** Package of the current media session ("" if none). */
+    public String getNowPlayingPkg() {
+        return mediaPkg != null ? mediaPkg : "";
+    }
+
+    /** Spotify TV / mobile are one player; SmartTube and YouTube TV are one player; else exact package. */
+    public static boolean samePlayerFamily(String a, String b) {
+        if (a == null || b == null || a.isEmpty() || b.isEmpty()) return false;
+        if (a.equals(b)) return true;
+        if (a.startsWith("com.spotify.") && b.startsWith("com.spotify.")) return true;
+        return isYoutubeFamily(a) && isYoutubeFamily(b);
+    }
+
+    private static boolean isYoutubeFamily(String p) {
+        return "org.smarttube.stable".equals(p) || "com.google.android.youtube.tv".equals(p)
+                || "com.liskovsoft.smarttubetv.beta".equals(p) || "com.teamsmart.videomanager.tv".equals(p);
+    }
+
+    /** True when pkg (or its player family) owns the live or recently paused session. */
+    public boolean isPlayingFrom(String pkg) {
+        return (mediaPlaying || mediaPausedRecent)
+                && mediaTitle != null && !mediaTitle.isEmpty()
+                && samePlayerFamily(mediaPkg, pkg);
+    }
+
+    /** Now Playing card built only from the live session (title, artist or channel, real art), or null. */
+    public BentoCard buildNowPlayingCard(String forPkg, int accent) {
+        if (!isPlayingFrom(forPkg)) return null;
+        String sub = (mediaArtist != null && !mediaArtist.isEmpty()) ? mediaArtist : resolveLabelQuick(mediaPkg);
+        return new BentoCard(
+                "np_live_" + mediaPkg,
+                mediaPlaying ? "NOW PLAYING" : "PAUSED",
+                mediaTitle,
+                sub,
+                mediaPlaying ? "Press OK to pause" : "Press OK to resume",
+                null,
+                mediaArtBitmap,
+                "media:play_pause",
+                mediaPkg,
+                accent);
     }
 
     public boolean isMediaPausedRecent() {
@@ -913,6 +1006,32 @@ public final class StageDataHub {
         return launchPackageSafe(ctx, spPkg);
     }
 
+    /** The session of pkg's player family (active one first), or null. */
+    private MediaController findControllerFor(String pkg) {
+        MediaController act = activeController;
+        if (act != null && samePlayerFamily(act.getPackageName(), pkg)) return act;
+        if (mediaSessionManager == null) return null;
+        try {
+            List<MediaController> list = mediaSessionManager.getActiveSessions(
+                    new ComponentName(appCtx, StageMediaListener.class));
+            MediaController best = null;
+            int bestRank = -1;
+            if (list != null) {
+                for (MediaController mc : list) {
+                    if (mc == null || !samePlayerFamily(mc.getPackageName(), pkg)) continue;
+                    int r = playbackRank(mc.getPlaybackState());
+                    if (r > bestRank) {
+                        bestRank = r;
+                        best = mc;
+                    }
+                }
+            }
+            return best;
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
     private boolean handleMediaAction(Context ctx, String actionUri, String fallbackPkg) {
         int keyCode = KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE;
         if ("media:next".equalsIgnoreCase(actionUri)) {
@@ -921,10 +1040,21 @@ public final class StageDataHub {
             keyCode = KeyEvent.KEYCODE_MEDIA_PREVIOUS;
         }
 
-        MediaController ctl = activeController;
-        if (ctl == null) {
-            syncMediaSessions();
+        MediaController ctl;
+        if (fallbackPkg != null && !fallbackPkg.isEmpty()) {
+            // A card on Spotify's stage controls Spotify, never whatever else happens to be playing
+            ctl = findControllerFor(fallbackPkg);
+            if (ctl == null) {
+                if (keyCode == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE) return launchPackageSafe(ctx, fallbackPkg);
+                safeToast(ctx, "Nothing is playing in " + resolveLabelQuick(fallbackPkg));
+                return true;
+            }
+        } else {
             ctl = activeController;
+            if (ctl == null) {
+                syncMediaSessions();
+                ctl = activeController;
+            }
         }
 
         if (ctl != null) {
@@ -946,16 +1076,15 @@ public final class StageDataHub {
                 mainHandler.postDelayed(new Runnable() {
                     @Override
                     public void run() {
-                        readControllerState(activeController, true);
-                        updateSystemSnapshotInternal(true);
-                        notifyDataUpdatedDebounced();
+                        syncMediaSessions();
+                        snapshotAsyncThenNotify();
                     }
                 }, 320L);
                 return true;
             } catch (Throwable ignored) { }
         }
 
-        // If nothing has an active session and user pressed Play, launch Spotify or last media app!
+        // If nothing has an active session and user pressed Play, launch the last media app
         if (keyCode == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE && !mediaPlaying) {
             String target = !fallbackPkg.isEmpty()
                     ? fallbackPkg
@@ -1116,11 +1245,9 @@ public final class StageDataHub {
             }
         } catch (Throwable ignored) { }
 
-        // 3. Ensure Classic Lite Home (com.bajee.tvlauncher) is always discoverable if installed
-        if (!found.containsKey(CLASSIC_HOME_PKG) && checkPkgInstalledDirect(pm, CLASSIC_HOME_PKG)) {
-            allPkgs.add(CLASSIC_HOME_PKG);
-            found.put(CLASSIC_HOME_PKG, new InstalledApp("Classic Lite Home", CLASSIC_HOME_PKG, true, true));
-        }
+        // 3. Lite Stage is the only launcher now: never list the retired Lite Home.
+        found.remove(CLASSIC_HOME_PKG);
+        allPkgs.remove(CLASSIC_HOME_PKG);
 
         List<InstalledApp> sortedApps = new ArrayList<InstalledApp>(found.values());
         Collections.sort(sortedApps, new Comparator<InstalledApp>() {
@@ -1435,8 +1562,13 @@ public final class StageDataHub {
         List<BentoCard> top = new ArrayList<BentoCard>(3);
         List<BentoCard> mini = new ArrayList<BentoCard>(4);
 
+        // What SmartTube / YouTube is playing right now leads, with the session's own thumbnail
+        BentoCard live = buildNowPlayingCard(ytPkg, 0xFFC4302B);
+        if (live != null) top.add(live);
+
         for (int i = 0; i < pool.size(); i++) {
             BentoCard src = pool.get(i);
+            if (live != null && src.title != null && src.title.equalsIgnoreCase(mediaTitle)) continue;
             BentoCard bound = new BentoCard(
                     src.id, src.badge, src.title, src.subtitle, src.caption,
                     src.imageUrl, null, src.actionUri, ytPkg, src.accentColor);
@@ -1448,7 +1580,10 @@ public final class StageDataHub {
                 break;
             }
         }
-        return new BentoFeed("More from channels", pool.size() + " live videos", top, mini);
+        String ytStatus = live != null
+                ? (mediaPlaying ? "Playing on TV" : "Paused")
+                : (pool.size() + " live videos");
+        return new BentoFeed("More from channels", ytStatus, top, mini);
     }
 
     private BentoFeed buildSpotifyBentoFeed() {
@@ -1461,25 +1596,12 @@ public final class StageDataHub {
         }
 
         List<BentoCard> top = new ArrayList<BentoCard>(3);
-        boolean hasLiveSession = (mediaPlaying || mediaPausedRecent)
-                && mediaTitle != null && !mediaTitle.isEmpty();
-
-        if (hasLiveSession) {
-            String badge = mediaPlaying ? "NOW PLAYING" : "PAUSED \u00B7 SPOTIFY";
-            String artist = (mediaArtist != null && !mediaArtist.isEmpty()) ? mediaArtist : "Spotify TV";
-            String fallbackImg = !tracksCopy.isEmpty() ? tracksCopy.get(0).imageUrl : null;
-            top.add(new BentoCard(
-                    "sp_live_now",
-                    badge,
-                    mediaTitle,
-                    artist,
-                    mediaPlaying ? "Press OK to Pause" : "Press OK to Resume",
-                    mediaArtBitmap == null ? fallbackImg : null,
-                    mediaArtBitmap,
-                    "media:play_pause",
-                    spPkg,
-                    0xFF1DB954));
-        }
+        // Only Spotify's own session becomes a Now Playing card here. Another app playing
+        // (SmartTube, Plex...) shows on that app's stage; Spotify keeps its charts.
+        BentoCard live = buildNowPlayingCard(spPkg, 0xFF1DB954);
+        boolean hasLiveSession = live != null;
+        boolean spotifyPlaying = hasLiveSession && mediaPlaying;
+        if (live != null) top.add(live);
 
         for (int i = 0; i < tracksCopy.size() && top.size() < 3; i++) {
             BentoCard t = tracksCopy.get(i);
@@ -1494,9 +1616,9 @@ public final class StageDataHub {
                 "sp_ctl_prev", "CONTROL", "\u23EE Previous Track", "Media Transport",
                 "Skip back", null, null, "media:prev", spPkg, 0xFF144D2F));
         mini.add(new BentoCard(
-                "sp_ctl_play", mediaPlaying ? "PLAYING" : "CONTROL",
-                mediaPlaying ? "\u23F8 Pause Music" : "\u23EF Play / Pause",
-                hasLiveSession ? mediaTitle : "Spotify Connect",
+                "sp_ctl_play", spotifyPlaying ? "PLAYING" : "CONTROL",
+                spotifyPlaying ? "\u23F8 Pause Music" : (hasLiveSession ? "\u25B6 Resume Music" : "\u25B6 Play on Spotify"),
+                hasLiveSession ? mediaTitle : "Spotify",
                 "Toggle audio", null, null, "media:play_pause", spPkg, 0xFF1DB954));
         mini.add(new BentoCard(
                 "sp_ctl_next", "CONTROL", "\u23ED Next Track", "Media Transport",
@@ -1520,7 +1642,7 @@ public final class StageDataHub {
                     "Updated today", null, null, "spotify:search:Afrobeats%20Hits", spPkg, 0xFF2C1E5C));
         }
 
-        String status = mediaPlaying ? "Playing on TV" : (hasLiveSession ? "Paused session" : "Live Global Charts");
+        String status = spotifyPlaying ? "Playing on TV" : (hasLiveSession ? "Paused session" : "Live Global Charts");
         return new BentoFeed("Controls & Popular Playlists", status, top, mini);
     }
 
@@ -1709,6 +1831,7 @@ public final class StageDataHub {
 
     private Map<String, List<CinemaItem>> fetchVidboxRscRows(Map<String, CinemaItem> cinemetaLookup) {
         Map<String, List<CinemaItem>> out = new HashMap<String, List<CinemaItem>>();
+        int[] runtimeBudget = { 14 };
         String rscBody = null;
         String origin = resolvedVidboxOrigin;
 
@@ -1772,14 +1895,16 @@ public final class StageDataHub {
                     String thumbUrl = "https://image.tmdb.org/t/p/w500" + backdropPath;
                     String logoUrl = !logoPath.isEmpty() ? ("https://image.tmdb.org/t/p/w500" + logoPath) : null;
 
-                    int runtimeMin = "tv".equals(mediaType) ? 52 : 122;
+                    int runtimeMin = parseRuntimeMinutes(o.optString("runtime", ""), 0);
                     CinemaItem match = cinemetaLookup.get(normTitle(title));
                     if (match != null) {
-                        if (match.runtimeMinutes > 15) runtimeMin = match.runtimeMinutes;
+                        if (runtimeMin <= 0 && match.runtimeMinutes > 15) runtimeMin = match.runtimeMinutes;
                         if (logoUrl == null && match.logoUrl != null) logoUrl = match.logoUrl;
                         if (rating <= 0.1 && match.rating > 0) rating = match.rating;
                         if (overview.isEmpty() && !match.overview.isEmpty()) overview = match.overview;
                     }
+
+                    if (runtimeMin <= 0) runtimeMin = lookupRuntimeMinutes(title, year, mediaType, runtimeBudget);
 
                     String eyebrow = rowName + " \u00B7 #" + (rowItems.size() + 1) + " Today";
                     String deepLink = origin + "/" + ("tv".equals(mediaType) ? "tv/" : "movie/") + id;
@@ -1843,8 +1968,8 @@ public final class StageDataHub {
                 String yearRaw = m.optString("releaseInfo", m.optString("year", "2026")).trim();
                 String year = yearRaw.length() >= 4 ? yearRaw.substring(0, 4) : "2026";
 
-                int runtimeMin = parseRuntimeMinutes(m.optString("runtime", ""),
-                        "tv".equals(mediaType) ? 50 : 120);
+                // 0 = unknown (never a shared made-up default)
+                int runtimeMin = parseRuntimeMinutes(m.optString("runtime", ""), 0);
 
                 String stremioType = "tv".equals(mediaType) ? "series" : "movie";
                 String deepLink = "stremio:///detail/" + stremioType + "/" + imdbId;
@@ -2312,7 +2437,10 @@ public final class StageDataHub {
         }
 
         if (best == null) {
-            detachActiveController();
+            if (activeController != null || !mediaPkg.isEmpty()) {
+                detachActiveController();
+                clearMediaState();
+            }
             checkAudioManagerFallback();
             return;
         }
@@ -2366,27 +2494,11 @@ public final class StageDataHub {
                 if (a == null || a.length() == 0) a = md.getText(MediaMetadata.METADATA_KEY_DISPLAY_SUBTITLE);
                 if (a != null) artist = a.toString().trim();
 
-                boolean trackChanged = !title.equals(this.mediaTitle) || !pkg.equals(this.mediaPkg);
-                if (reloadArt || trackChanged) {
-                    Bitmap rawArt = md.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART);
-                    if (rawArt == null) rawArt = md.getBitmap(MediaMetadata.METADATA_KEY_ART);
-                    if (rawArt == null) rawArt = md.getBitmap(MediaMetadata.METADATA_KEY_DISPLAY_ICON);
-                    if (rawArt != null && !rawArt.isRecycled() && rawArt.getWidth() > 0 && rawArt.getHeight() > 0) {
-                        int maxSide = 320;
-                        float scale = Math.min(1f, maxSide / (float) Math.max(rawArt.getWidth(), rawArt.getHeight()));
-                        int tw = Math.max(1, Math.round(rawArt.getWidth() * scale));
-                        int th = Math.max(1, Math.round(rawArt.getHeight() * scale));
-                        Bitmap copy = Bitmap.createScaledBitmap(rawArt, tw, th, true);
-                        if (copy == rawArt) {
-                            copy = rawArt.copy(Bitmap.Config.RGB_565, false);
-                        }
-                        this.mediaArtBitmap = copy;
-                    } else if (trackChanged) {
-                        this.mediaArtBitmap = null;
-                    }
-                }
+                readSessionArt(md, pkg, title, reloadArt);
+            } else if (!(pkg + "|").equals(mediaArtTrackKey)) {
+                resetArt(pkg + "|");
+                requestArtAsync(pkg + "|", pkg, null);
             }
-
             this.mediaPkg = pkg;
             this.mediaPlaying = playing;
             this.mediaPausedRecent = (st == PlaybackState.STATE_PAUSED)
@@ -2394,6 +2506,211 @@ public final class StageDataHub {
             this.mediaTitle = title;
             this.mediaArtist = artist;
         } catch (Throwable ignored) { }
+    }
+
+    // ---- Now Playing art: always the real session's art, never another app's ----
+
+    /** Reads cover art from the session's metadata; falls back to its art URI, then to the app icon. */
+    private void readSessionArt(MediaMetadata md, String pkg, String title, boolean reloadArt) {
+        String trackKey = pkg + "|" + title;
+        boolean trackChanged = !trackKey.equals(mediaArtTrackKey);
+        Bitmap rawArt = null;
+        try {
+            rawArt = md.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART);
+            if (rawArt == null) rawArt = md.getBitmap(MediaMetadata.METADATA_KEY_ART);
+            if (rawArt == null) rawArt = md.getBitmap(MediaMetadata.METADATA_KEY_DISPLAY_ICON);
+        } catch (Throwable ignored) { }
+        if (rawArt != null && !rawArt.isRecycled() && rawArt.getWidth() > 1 && rawArt.getHeight() > 1) {
+            int rawId = System.identityHashCode(rawArt);
+            if (!trackChanged && !reloadArt && rawId == lastRawArtId && mediaArtBitmap != null && !mediaArtIsFallback) {
+                return;
+            }
+            Bitmap copy = scaleArt(rawArt);
+            if (copy != null) {
+                mediaArtBitmap = copy;
+                mediaArtIsFallback = false;
+                mediaArtTrackKey = trackKey;
+                lastRawArtId = rawId;
+                return;
+            }
+        }
+        if (trackChanged) resetArt(trackKey);
+        if (mediaArtBitmap == null) {
+            String uri = null;
+            try {
+                uri = md.getString(MediaMetadata.METADATA_KEY_ALBUM_ART_URI);
+                if (uri == null || uri.isEmpty()) uri = md.getString(MediaMetadata.METADATA_KEY_ART_URI);
+                if (uri == null || uri.isEmpty()) uri = md.getString(MediaMetadata.METADATA_KEY_DISPLAY_ICON_URI);
+            } catch (Throwable ignored) { }
+            requestArtAsync(trackKey, pkg, uri);
+        }
+    }
+
+    private void resetArt(String trackKey) {
+        mediaArtBitmap = null;
+        mediaArtIsFallback = false;
+        mediaArtTrackKey = trackKey;
+        lastRawArtId = 0;
+    }
+
+    private static Bitmap scaleArt(Bitmap raw) {
+        try {
+            int maxSide = 320;
+            float scale = Math.min(1f, maxSide / (float) Math.max(raw.getWidth(), raw.getHeight()));
+            int tw = Math.max(1, Math.round(raw.getWidth() * scale));
+            int th = Math.max(1, Math.round(raw.getHeight() * scale));
+            Bitmap copy = Bitmap.createScaledBitmap(raw, tw, th, true);
+            if (copy == raw) copy = raw.copy(Bitmap.Config.RGB_565, false);
+            return copy;
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    /** Background: load the art URI (http / content / file), else bake the playing app's own icon art. */
+    private void requestArtAsync(final String trackKey, final String pkg, final String uri) {
+        if (pkg == null || pkg.isEmpty() || trackKey.equals(pendingArtKey)) return;
+        pendingArtKey = trackKey;
+        try {
+            mediaExecutor.execute(new Runnable() {
+                @Override
+                public void run() {
+                    Bitmap b = null;
+                    boolean fallback = false;
+                    try {
+                        if (uri != null && !uri.isEmpty()) b = decodeArtUri(uri);
+                    } catch (Throwable ignored) { }
+                    if (b == null) {
+                        try {
+                            String label = resolveLabelQuick(pkg);
+                            int accent = com.bajee.stagelauncher.ui.DockIconFactory.getAppAccentColor(appCtx, pkg, 0xFF3A5AC8);
+                            b = StageArt.renderAppCard(appCtx, pkg, label, accent, 320, 320);
+                            fallback = b != null;
+                        } catch (Throwable ignored) { }
+                    }
+                    final Bitmap out = b;
+                    final boolean isFallback = fallback;
+                    mainHandler.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            if (trackKey.equals(pendingArtKey)) pendingArtKey = "";
+                            String cur = mediaPkg + "|" + mediaTitle;
+                            if (out == null || !trackKey.equals(cur) || !trackKey.equals(mediaArtTrackKey)) return;
+                            if (mediaArtBitmap != null && !mediaArtIsFallback) return; // real art won meanwhile
+                            mediaArtBitmap = out;
+                            mediaArtIsFallback = isFallback;
+                            snapshotAsyncThenNotify();
+                        }
+                    });
+                }
+            });
+        } catch (Throwable t) {
+            pendingArtKey = "";
+        }
+    }
+
+    private Bitmap decodeArtUri(String uriStr) {
+        byte[] data = null;
+        if (uriStr.startsWith("http://") || uriStr.startsWith("https://")) {
+            HttpURLConnection conn = null;
+            try {
+                conn = (HttpURLConnection) new URL(uriStr).openConnection();
+                conn.setConnectTimeout(6000);
+                conn.setReadTimeout(6000);
+                conn.setInstanceFollowRedirects(true);
+                conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 14) LiteStage");
+                if (conn.getResponseCode() / 100 != 2) return null;
+                data = readCapped(conn.getInputStream(), 3 * 1024 * 1024);
+            } catch (Throwable t) {
+                return null;
+            } finally {
+                if (conn != null) {
+                    try { conn.disconnect(); } catch (Throwable ignored) { }
+                }
+            }
+        } else {
+            InputStream in = null;
+            try {
+                in = appCtx.getContentResolver().openInputStream(Uri.parse(uriStr));
+                if (in != null) data = readCapped(in, 3 * 1024 * 1024);
+            } catch (Throwable t) {
+                return null;
+            } finally {
+                if (in != null) {
+                    try { in.close(); } catch (Throwable ignored) { }
+                }
+            }
+        }
+        if (data == null || data.length == 0) return null;
+        BitmapFactory.Options o = new BitmapFactory.Options();
+        o.inJustDecodeBounds = true;
+        BitmapFactory.decodeByteArray(data, 0, data.length, o);
+        if (o.outWidth <= 0 || o.outHeight <= 0) return null;
+        int sample = 1;
+        while (Math.max(o.outWidth, o.outHeight) / (sample * 2) >= 320) sample *= 2;
+        BitmapFactory.Options d = new BitmapFactory.Options();
+        d.inSampleSize = sample;
+        d.inPreferredConfig = Bitmap.Config.RGB_565;
+        Bitmap raw = BitmapFactory.decodeByteArray(data, 0, data.length, d);
+        if (raw == null) return null;
+        Bitmap scaled = scaleArt(raw);
+        if (scaled != null && scaled != raw) raw.recycle();
+        return scaled != null ? scaled : raw;
+    }
+
+    private static byte[] readCapped(InputStream in, int cap) throws java.io.IOException {
+        ByteArrayOutputStream bos = new ByteArrayOutputStream(64 * 1024);
+        byte[] buf = new byte[16 * 1024];
+        int n;
+        while ((n = in.read(buf)) > 0) {
+            bos.write(buf, 0, n);
+            if (bos.size() > cap) return null;
+        }
+        return bos.toByteArray();
+    }
+
+    private String resolveLabelQuick(String pkg) {
+        if (pkg == null || pkg.isEmpty()) return "";
+        if ("org.smarttube.stable".equals(pkg)) return "SmartTube";
+        try {
+            PackageManager pm = appCtx.getPackageManager();
+            CharSequence cs = pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0));
+            if (cs != null && cs.length() > 0) return cs.toString();
+        } catch (Throwable ignored) { }
+        return pkg;
+    }
+
+    /** No session any more: forget title, app and art so nothing stale shows on another app's stage. */
+    private void clearMediaState() {
+        mediaTitle = "";
+        mediaArtist = "";
+        mediaPkg = "";
+        mediaPlaying = false;
+        mediaPausedRecent = false;
+        resetArt("");
+        pendingArtKey = "";
+    }
+
+    /** Snapshot reads /proc and storage: never on the UI thread. Notifies the UI when it is fresh. */
+    private void snapshotAsyncThenNotify() {
+        try {
+            mediaExecutor.execute(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        updateSystemSnapshotInternal(true);
+                    } catch (Throwable ignored) { }
+                    mainHandler.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            notifyDataUpdatedDebounced();
+                        }
+                    });
+                }
+            });
+        } catch (Throwable t) {
+            notifyDataUpdatedDebounced();
+        }
     }
 
     private void checkAudioManagerFallback() {
@@ -2420,7 +2737,7 @@ public final class StageDataHub {
 
     private void refreshMediaAndSystemAsync() {
         syncMediaSessions();
-        netExecutor.execute(new Runnable() {
+        mediaExecutor.execute(new Runnable() {
             @Override
             public void run() {
                 updateSystemSnapshotInternal(true);
@@ -2861,7 +3178,7 @@ public final class StageDataHub {
                                         logo.isEmpty() ? null : logo,
                                         c.optDouble("rating", 0.0),
                                         c.optString("year", "2026"),
-                                        c.optInt("runtimeMinutes", 115),
+                                        c.optInt("runtimeMinutes", 0),
                                         c.optString("mediaType", "movie"),
                                         c.optString("deepLinkUrl", ""),
                                         c.optString("targetPackage", "com.vidbox.tv")));
@@ -3139,24 +3456,102 @@ public final class StageDataHub {
         return s;
     }
 
+    /** "120 min", "2h 46min", "1 h 5 m", "PT2H10M" -> minutes (fallback when unknown or implausible). */
     private static int parseRuntimeMinutes(String runtimeStr, int fallback) {
         if (runtimeStr == null || runtimeStr.isEmpty()) return fallback;
-        StringBuilder digits = new StringBuilder(4);
-        for (int i = 0; i < runtimeStr.length(); i++) {
-            char ch = runtimeStr.charAt(i);
-            if (ch >= '0' && ch <= '9') {
-                digits.append(ch);
-            } else if (digits.length() > 0) {
-                break;
+        try {
+            String r = runtimeStr.toLowerCase(Locale.US);
+            int total = 0;
+            int num = -1;
+            boolean any = false;
+            for (int i = 0; i < r.length(); i++) {
+                char ch = r.charAt(i);
+                if (ch >= '0' && ch <= '9') {
+                    num = (num < 0 ? 0 : num * 10) + (ch - '0');
+                    if (num > 10000) return fallback;
+                } else if (num >= 0) {
+                    if (ch == 'h') {
+                        total += num * 60;
+                        any = true;
+                        num = -1;
+                    } else if (ch == 'm') {
+                        total += num;
+                        any = true;
+                        num = -1;
+                    } else if (ch != ' ') {
+                        // "120 min" style separator: treat as minutes when nothing else follows
+                        total += num;
+                        any = true;
+                        num = -1;
+                    }
+                }
             }
-        }
-        if (digits.length() > 0) {
-            try {
-                int parsed = Integer.parseInt(digits.toString());
-                if (parsed >= 15 && parsed <= 360) return parsed;
-            } catch (Throwable ignored) { }
-        }
+            if (num >= 0) {
+                total += num;
+                any = true;
+            }
+            if (any && total >= 15 && total <= 360) return total;
+        } catch (Throwable ignored) { }
         return fallback;
+    }
+
+    // ---- Real runtimes for "Ends at" (Cinemeta search + meta, cached on disk) ----
+
+    private static final String PREFS_RUNTIME = "lite_stage_runtimes";
+
+    /**
+     * Real runtime in minutes for a title, or 0 when unknown. Never invents a number: two different
+     * shows must not show the same made-up "Ends at". Uses at most budget[0] network lookups.
+     */
+    private int lookupRuntimeMinutes(String title, String year, String mediaType, int[] budget) {
+        if (title == null || title.isEmpty()) return 0;
+        boolean tv = "tv".equals(mediaType);
+        String key = (tv ? "tv|" : "mv|") + normTitle(title) + "|" + (year != null ? year : "");
+        SharedPreferences rp;
+        try {
+            rp = appCtx.getSharedPreferences(PREFS_RUNTIME, Context.MODE_PRIVATE);
+            int cached = rp.getInt(key, Integer.MIN_VALUE);
+            if (cached != Integer.MIN_VALUE) return Math.max(0, cached);
+        } catch (Throwable t) {
+            return 0;
+        }
+        if (budget == null || budget[0] <= 0) return 0;
+        budget[0]--;
+        int minutes = -1;
+        try {
+            String type = tv ? "series" : "movie";
+            HttpResult res = httpGetFollowRedirects("https://v3-cinemeta.strem.io/catalog/" + type
+                    + "/top/search=" + Uri.encode(title) + ".json", false, 6000);
+            String imdb = null;
+            if (res != null && res.body != null) {
+                JSONArray metas = new JSONObject(res.body).optJSONArray("metas");
+                String want = normTitle(title);
+                for (int i = 0; metas != null && i < Math.min(metas.length(), 8); i++) {
+                    JSONObject m = metas.optJSONObject(i);
+                    if (m == null || !want.equals(normTitle(m.optString("name", "")))) continue;
+                    String rel = m.optString("releaseInfo", "");
+                    if (imdb == null) imdb = m.optString("imdb_id", m.optString("id", ""));
+                    if (year != null && !year.isEmpty() && rel.startsWith(year)) {
+                        imdb = m.optString("imdb_id", m.optString("id", ""));
+                        break;
+                    }
+                }
+            }
+            if (imdb != null && imdb.startsWith("tt")) {
+                HttpResult meta = httpGetFollowRedirects("https://v3-cinemeta.strem.io/meta/" + type + "/" + imdb + ".json", false, 6000);
+                if (meta != null && meta.body != null) {
+                    JSONObject mo = new JSONObject(meta.body).optJSONObject("meta");
+                    if (mo != null) minutes = parseRuntimeMinutes(mo.optString("runtime", ""), -1);
+                }
+            }
+            if (res == null) return 0; // offline: try again next refresh
+        } catch (Throwable t) {
+            return 0;
+        }
+        try {
+            rp.edit().putInt(key, minutes).apply();
+        } catch (Throwable ignored) { }
+        return Math.max(0, minutes);
     }
 
     private static String normTitle(String t) {

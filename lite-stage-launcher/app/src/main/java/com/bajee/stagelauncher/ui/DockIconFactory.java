@@ -88,6 +88,9 @@ public final class DockIconFactory {
                 && SQUIRCLE_CACHE.get("pkg|" + item.packageName) == null) {
             SQUIRCLE_CACHE.put("pkg|" + item.packageName, bmp);
         }
+        if (ACCENT_CACHE.get("dock|" + key) == null) {
+            ACCENT_CACHE.put("dock|" + key, vibrantColor(bmp, 0xFF9FD4FF));
+        }
         return bmp;
     }
 
@@ -96,6 +99,76 @@ public final class DockIconFactory {
         if (item == null) return null;
         Bitmap b = SQUIRCLE_CACHE.get(dockKey(item));
         return (b != null && !b.isRecycled()) ? b : null;
+    }
+
+    /**
+     * Accent colour of a dock item's baked squircle (for the Liquid Glass focus frame).
+     * Cache only: known after {@link #getDockSquircle} ran once for the item.
+     */
+    public static synchronized int peekDockAccent(StageModels.DockItem item, int fallback) {
+        if (item == null) return fallback;
+        Integer c = ACCENT_CACHE.get("dock|" + dockKey(item));
+        if (c != null) return c;
+        if (item.packageName != null) {
+            c = ACCENT_CACHE.get(item.packageName);
+            if (c != null) return c;
+        }
+        return fallback;
+    }
+
+    /** Accent colour of an app (cache only). Known after its squircle or getAppAccentColor ran once. */
+    public static synchronized int peekAppAccent(String packageName, int fallback) {
+        if (packageName == null) return fallback;
+        Integer c = ACCENT_CACHE.get(packageName);
+        if (c != null) return c;
+        c = ACCENT_CACHE.get("sq|" + packageName);
+        return c != null ? c : fallback;
+    }
+
+    /**
+     * Small app thumbnail for bento mini cards / strips: the app's real high-res squircle centred on
+     * a glass gradient of its own colour. No text at all (tiny banner wordmarks like "Chr..." looked
+     * cheap). Cached; call off the UI thread the first time. The returned bitmap belongs to the
+     * cache: copy it if you keep it longer than a bind.
+     */
+    public static Bitmap getAppThumb(Context ctx, String packageName, String label, int widthPx, int heightPx, int radiusPx) {
+        if (widthPx <= 0 || heightPx <= 0) return null;
+        String key = "thumb|" + (packageName != null ? packageName : label) + "@" + widthPx + "x" + heightPx + "r" + radiusPx;
+        synchronized (DockIconFactory.class) {
+            Bitmap hit = BANNER_CACHE.get(key);
+            if (hit != null && !hit.isRecycled()) return hit;
+        }
+        Bitmap sq = getAppSquircle(ctx, packageName, label);
+        int accent = 0xFF3A4660;
+        if (sq != null) accent = vibrantColor(sq, accent);
+        int tint = LiquidGlass.glassTint(accent);
+
+        Bitmap raw = Bitmap.createBitmap(widthPx, heightPx, Bitmap.Config.ARGB_8888);
+        Canvas c = new Canvas(raw);
+        Paint p = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.DITHER_FLAG | Paint.FILTER_BITMAP_FLAG);
+        p.setShader(new LinearGradient(0, 0, widthPx * 0.35f, heightPx,
+                blendColor(tint, 0xFF141A2A, 0.38f), blendColor(tint, 0xFF080B12, 0.80f), Shader.TileMode.CLAMP));
+        c.drawRect(0, 0, widthPx, heightPx, p);
+        p.setShader(new RadialGradient(widthPx * 0.5f, heightPx * 0.46f, Math.max(widthPx, heightPx) * 0.62f,
+                (0x55 << 24) | (tint & 0x00FFFFFF), tint & 0x00FFFFFF, Shader.TileMode.CLAMP));
+        c.drawRect(0, 0, widthPx, heightPx, p);
+        p.setShader(null);
+        if (sq != null && !sq.isRecycled()) {
+            float side = Math.min(heightPx * 0.74f, widthPx * 0.74f);
+            float l = (widthPx - side) * 0.5f;
+            float t = (heightPx - side) * 0.5f;
+            Paint sh = new Paint(Paint.ANTI_ALIAS_FLAG);
+            sh.setColor(0x55000000);
+            float sr = side * 0.23f;
+            c.drawRoundRect(new RectF(l + side * 0.03f, t + side * 0.07f, l + side * 0.97f, t + side * 1.05f), sr, sr, sh);
+            c.drawBitmap(sq, null, new RectF(l, t, l + side, t + side), p);
+        }
+        Bitmap baked = bakeRoundedExact(raw, widthPx, heightPx, radiusPx);
+        if (baked != raw) raw.recycle();
+        synchronized (DockIconFactory.class) {
+            BANNER_CACHE.put(key, baked);
+        }
+        return baked;
     }
 
     /** Cache-only lookup of an app squircle by package (never renders). */
@@ -113,6 +186,9 @@ public final class DockIconFactory {
         }
         Bitmap bmp = renderSquircle(ctx, packageName != null ? packageName : "", label, packageName);
         SQUIRCLE_CACHE.put(key, bmp);
+        if (packageName != null && ACCENT_CACHE.get("sq|" + packageName) == null) {
+            ACCENT_CACHE.put("sq|" + packageName, vibrantColor(bmp, 0xFF9FD4FF));
+        }
         return bmp;
     }
 
@@ -210,41 +286,93 @@ public final class DockIconFactory {
             drawVidboxIcon(c, p);
         } else if (token.contains("mbox") || token.contains("moviebox")) {
             drawMovieBoxIcon(c, p);
-        } else if (token.contains("appletv") || token.contains("apple tv")) {
-            drawAppleTvIcon(c, p);
-        } else if (token.contains("stremio")) {
+        } else if ((token.contains("appletv") || token.contains("apple tv")) && !hasRealIcon(ctx, pkg)) {
+            drawAppleTvIcon(ctx, c, p);
+        } else if (token.contains("stremio") && !hasRealIcon(ctx, pkg)) {
             drawStremioIcon(c, p);
-        } else if (token.contains("plex")) {
+        } else if (token.contains("plex") && !hasRealIcon(ctx, pkg)) {
             drawPlexIcon(c, p);
-        } else if (token.contains("eshare") || token.contains("icast") || token.contains("live_tv") || token.contains("orange")) {
-            drawLiveCastIcon(c, p, label);
+        } else if ((token.contains("eshare") || token.contains("icast") || token.contains("live_tv") || token.contains("orange"))
+                && !hasRealIcon(ctx, pkg)) {
+            drawLiveCastIcon(ctx, c, p);
         } else {
             drawGenericInstalledAppIcon(ctx, c, p, pkg, label);
         }
 
-        // Bake clean anti-aliased squircle mask using BitmapShader (zero runtime clipPath!)
+        Bitmap outBmp = bakeGlassSquircle(raw, out, k);
+        raw.recycle();
+        return outBmp;
+    }
+
+    /**
+     * Apple continuous-corner squircle (superellipse, n = 5) as a Path in a size x size box,
+     * inset by {@code inset} px. Only used while baking (software canvas), never in onDraw.
+     */
+    static Path squirclePath(float size, float inset) {
+        Path path = new Path();
+        float half = size * 0.5f;
+        float r = half - inset;
+        final int steps = 96;
+        final double n = 5.0;
+        for (int i = 0; i <= steps; i++) {
+            double t = (Math.PI * 2.0 * i) / steps;
+            double ct = Math.cos(t);
+            double st = Math.sin(t);
+            float x = (float) (half + r * Math.signum(ct) * Math.pow(Math.abs(ct), 2.0 / n));
+            float y = (float) (half + r * Math.signum(st) * Math.pow(Math.abs(st), 2.0 / n));
+            if (i == 0) path.moveTo(x, y);
+            else path.lineTo(x, y);
+        }
+        path.close();
+        return path;
+    }
+
+    /**
+     * Masks raw art into the continuous-corner squircle and bakes the Liquid Glass droplet finish
+     * from kaa: soft top sheen, bottom depth shade, chromatic inner bevel, black hairline and the
+     * diagonal specular rim. Everything lands in the cached bitmap: onDraw only blits it.
+     */
+    private static Bitmap bakeGlassSquircle(Bitmap raw, int out, float k) {
         Bitmap outBmp = Bitmap.createBitmap(out, out, Bitmap.Config.ARGB_8888);
         Canvas oc = new Canvas(outBmp);
+        Path shape = squirclePath(out, 0f);
+
         Paint sp = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
         sp.setShader(new BitmapShader(raw, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP));
-        float rad = SQUIRCLE_RADIUS * k;
-        RectF rect = new RectF(0f, 0f, out, out);
-        oc.drawRoundRect(rect, rad, rad, sp);
+        oc.drawPath(shape, sp);
 
-        // Soft top glass sheen + crisp hairline rim (tvOS tile finish)
-        Paint sheen = new Paint(Paint.ANTI_ALIAS_FLAG);
-        sheen.setShader(new LinearGradient(0, 0, 0, out * 0.5f, 0x16FFFFFF, 0x00FFFFFF, Shader.TileMode.CLAMP));
-        oc.drawRoundRect(rect, rad, rad, sheen);
+        // Glass sheen across the top 46% (light catching the droplet) and a faint depth shade below
+        Paint sheen = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.DITHER_FLAG);
+        sheen.setShader(new LinearGradient(0, 0, 0, out * 0.46f, 0x24FFFFFF, 0x00FFFFFF, Shader.TileMode.CLAMP));
+        oc.drawPath(shape, sheen);
+        sheen.setShader(new LinearGradient(0, out * 0.62f, 0, out, 0x00000000, 0x1C000000, Shader.TileMode.CLAMP));
+        oc.drawPath(shape, sheen);
 
-        Paint border = new Paint(Paint.ANTI_ALIAS_FLAG);
-        border.setStyle(Paint.Style.STROKE);
-        border.setStrokeWidth(1.6f * k);
-        border.setColor(0x26FFFFFF);
-        float in = 0.8f * k;
-        RectF inset = new RectF(in, in, out - in, out - in);
-        oc.drawRoundRect(inset, rad - in, rad - in, border);
+        // Chromatic inner bevel (cyan top-left -> lilac -> pink bottom-right)
+        float bevelIn = 2.6f * k;
+        Paint bevel = new Paint(Paint.ANTI_ALIAS_FLAG);
+        bevel.setStyle(Paint.Style.STROKE);
+        bevel.setStrokeWidth(2.4f * k);
+        bevel.setShader(new LinearGradient(out * 0.12f, 0, out * 0.88f, out,
+                new int[] { 0x4DC8F0FF, 0x0DFFFFFF, 0x1AE8B8FF, 0x3DFFD6F6 },
+                new float[] { 0f, 0.35f, 0.72f, 1f }, Shader.TileMode.CLAMP));
+        oc.drawPath(squirclePath(out, bevelIn), bevel);
 
-        raw.recycle();
+        // Outer black hairline keeps white tiles separated from bright backdrops
+        Paint hair = new Paint(Paint.ANTI_ALIAS_FLAG);
+        hair.setStyle(Paint.Style.STROKE);
+        hair.setStrokeWidth(1.1f * k);
+        hair.setColor(0x42000000);
+        oc.drawPath(squirclePath(out, 0.55f * k), hair);
+
+        // Specular rim: bright top-left glint, cool cyan, clear middle, lilac, bright bottom-right
+        Paint rim = new Paint(Paint.ANTI_ALIAS_FLAG);
+        rim.setStyle(Paint.Style.STROKE);
+        rim.setStrokeWidth(1.9f * k);
+        rim.setShader(new LinearGradient(out * 0.05f, 0, out * 0.95f, out,
+                new int[] { 0xE6FFFFFF, 0x8FC8F0FF, 0x2EFFFFFF, 0x66E0C8FF, 0xB3FFFFFF },
+                new float[] { 0f, 0.18f, 0.48f, 0.80f, 1f }, Shader.TileMode.CLAMP));
+        oc.drawPath(squirclePath(out, 1.35f * k), rim);
         return outBmp;
     }
 
@@ -503,70 +631,72 @@ public final class DockIconFactory {
         c.drawText("MOVIEBOX", 96f, 154f, tp);
     }
 
-    /** Apple TV: Sleek anodized graphite squircle with crisp white tvOS wordmark. */
-    private static void drawAppleTvIcon(Canvas c, Paint p) {
-        p.setShader(new LinearGradient(0, 0, 0, ICON_SIZE, 0xFF2C2F36, 0xFF16181D, Shader.TileMode.CLAMP));
-        c.drawRect(0, 0, ICON_SIZE, ICON_SIZE, p);
-        p.setShader(null);
-
-        Paint tp = new Paint(Paint.ANTI_ALIAS_FLAG);
-        tp.setColor(Color.WHITE);
-        tp.setTypeface(Typeface.create("sans-serif", Typeface.BOLD));
-        tp.setTextAlign(Paint.Align.CENTER);
-        tp.setTextSize(54f);
-        c.drawText("\uF8FFtv", 96f, 114f, tp);
+    /** True when the package ships a loadable launcher icon (its own artwork beats any fallback). */
+    private static boolean hasRealIcon(Context ctx, String pkg) {
+        if (pkg == null || pkg.isEmpty()) return false;
+        try {
+            return loadHiResIcon(ctx, pkg) != null;
+        } catch (Throwable t) {
+            return false;
+        }
     }
 
+    /** Neutral glyph tile: gradient + one of our own vector glyphs (fallback when an app has no icon). */
+    private static void drawGlyphTile(Context ctx, Canvas c, Paint p, int top, int bottom, int glyphRes, float inset) {
+        p.setShader(new LinearGradient(0, 0, ICON_SIZE * 0.4f, ICON_SIZE, top, bottom, Shader.TileMode.CLAMP));
+        c.drawRect(0, 0, ICON_SIZE, ICON_SIZE, p);
+        p.setShader(null);
+        try {
+            Drawable d = ctx.getResources().getDrawable(glyphRes, null);
+            if (d != null) {
+                d = d.mutate();
+                int in = Math.round(inset);
+                d.setBounds(in, in, ICON_SIZE - in, ICON_SIZE - in);
+                d.draw(c);
+            }
+        } catch (Throwable ignored) { }
+    }
+
+    /** Apple TV fallback (app not installed / no icon): graphite tile with a TV glyph. */
+    private static void drawAppleTvIcon(Context ctx, Canvas c, Paint p) {
+        drawGlyphTile(ctx, c, p, 0xFF3A3E47, 0xFF15171C, com.bajee.stagelauncher.R.drawable.ic_tv, 46f);
+    }
+
+    /** Stremio fallback: deep violet tile with a play glyph. */
     private static void drawStremioIcon(Canvas c, Paint p) {
-        p.setShader(new LinearGradient(0, 0, ICON_SIZE, ICON_SIZE, 0xFF3B246B, 0xFF1B1035, Shader.TileMode.CLAMP));
+        p.setShader(new LinearGradient(0, 0, ICON_SIZE * 0.4f, ICON_SIZE, 0xFF5B3A9E, 0xFF1E1240, Shader.TileMode.CLAMP));
         c.drawRect(0, 0, ICON_SIZE, ICON_SIZE, p);
         p.setShader(null);
-
-        Paint dp = new Paint(Paint.ANTI_ALIAS_FLAG);
-        dp.setColor(0xFF8A5CFF);
-        c.save();
-        c.rotate(45f, 96f, 96f);
-        c.drawRoundRect(new RectF(54f, 54f, 138f, 138f), 16f, 16f, dp);
-        c.restore();
-
-        dp.setColor(Color.WHITE);
+        p.setColor(Color.WHITE);
         Path tri = new Path();
-        tri.moveTo(85f, 76f);
-        tri.lineTo(117f, 96f);
-        tri.lineTo(85f, 116f);
+        tri.moveTo(80f, 64f);
+        tri.lineTo(130f, 96f);
+        tri.lineTo(80f, 128f);
         tri.close();
-        c.drawPath(tri, dp);
+        c.drawPath(tri, p);
     }
 
+    /** Plex fallback: charcoal tile with a warm amber play chevron. */
     private static void drawPlexIcon(Canvas c, Paint p) {
-        c.drawColor(0xFF181A1F);
-        Paint tp = new Paint(Paint.ANTI_ALIAS_FLAG);
-        tp.setColor(0xFFE5A00D);
-        tp.setTypeface(Typeface.create("sans-serif", Typeface.BOLD));
-        tp.setTextAlign(Paint.Align.CENTER);
-        tp.setTextSize(46f);
-        c.drawText("plex", 96f, 110f, tp);
-    }
-
-    /** Frame 02 style: Crisp porcelain squircle with vivid orange screen badge (EShare / i-Cast / Live TV). */
-    private static void drawLiveCastIcon(Canvas c, Paint p, String label) {
-        p.setShader(new LinearGradient(0, 0, 0, ICON_SIZE, 0xFFF7F5F0, 0xFFE6E3DC, Shader.TileMode.CLAMP));
+        p.setShader(new LinearGradient(0, 0, 0, ICON_SIZE, 0xFF2A2C31, 0xFF141518, Shader.TileMode.CLAMP));
         c.drawRect(0, 0, ICON_SIZE, ICON_SIZE, p);
         p.setShader(null);
+        Paint cp = new Paint(Paint.ANTI_ALIAS_FLAG);
+        cp.setColor(0xFFEBAF00);
+        cp.setStyle(Paint.Style.STROKE);
+        cp.setStrokeWidth(26f);
+        cp.setStrokeCap(Paint.Cap.ROUND);
+        cp.setStrokeJoin(Paint.Join.ROUND);
+        Path ch = new Path();
+        ch.moveTo(80f, 56f);
+        ch.lineTo(118f, 96f);
+        ch.lineTo(80f, 136f);
+        c.drawPath(ch, cp);
+    }
 
-        p.setColor(0xFFFF7900);
-        c.drawRoundRect(new RectF(56f, 36f, 136f, 112f), 12f, 12f, p);
-        p.setColor(0x55FFFFFF);
-        c.drawRect(66f, 98f, 126f, 103f, p);
-
-        Paint tp = new Paint(Paint.ANTI_ALIAS_FLAG);
-        tp.setColor(0xFF1A1D24);
-        tp.setTypeface(Typeface.create("sans-serif", Typeface.BOLD));
-        tp.setTextAlign(Paint.Align.CENTER);
-        tp.setTextSize(22f);
-        String shortLbl = (label != null && label.length() > 0) ? label : "Live TV";
-        if (shortLbl.length() > 10) shortLbl = shortLbl.substring(0, 10);
-        c.drawText(shortLbl, 96f, 148f, tp);
+    /** Cast / Live TV fallback (no real icon): warm orange tile with a TV glyph, no tiny label text. */
+    private static void drawLiveCastIcon(Context ctx, Canvas c, Paint p) {
+        drawGlyphTile(ctx, c, p, 0xFFFF9A3C, 0xFFE0561A, com.bajee.stagelauncher.R.drawable.ic_tv, 44f);
     }
 
     /** Wraps any installed Android TV or sideloaded app icon cleanly inside a harmonized high-craft squircle. */
@@ -605,10 +735,12 @@ public final class DockIconFactory {
             }
         }
 
-        // --- Leanback banner with uniform background (TV-only apps whose icon is missing or low-res) ---
-        boolean lowResIcon = icon instanceof BitmapDrawable && ((BitmapDrawable) icon).getBitmap() != null
-                && ((BitmapDrawable) icon).getBitmap().getWidth() < 128;
-        if (icon == null || probe == null || lowResIcon) {
+        // --- Leanback banner only when the app has no usable icon at all. Banners carry tiny wordmark
+        //     text ("Google Play Store", "Chr...") that looks cheap squeezed into a square tile, so the
+        //     app's own icon always wins, even a lower-res one (drawn with bitmap filtering). ---
+        boolean tinyIcon = icon instanceof BitmapDrawable && ((BitmapDrawable) icon).getBitmap() != null
+                && ((BitmapDrawable) icon).getBitmap().getWidth() < 40;
+        if (icon == null || probe == null || tinyIcon) {
             if (drawBannerTile(ctx, c, pkg)) {
                 if (probe != null) probe.recycle();
                 return;

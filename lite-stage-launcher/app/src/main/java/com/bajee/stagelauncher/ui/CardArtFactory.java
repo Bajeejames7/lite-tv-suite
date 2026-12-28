@@ -101,13 +101,24 @@ final class CardArtFactory {
             float cx = w * 0.5f;
             float cy = h * (bottomScrim ? 0.40f : 0.5f);
             float discR = m * 0.20f;
-            p.setColor(0x24FFFFFF);
+            // Liquid Glass droplet disc: frosted body, chromatic bevel, diagonal specular rim
+            p.setShader(new LinearGradient(0, cy - discR, 0, cy + discR,
+                    new int[] { 0x40FFFFFF, 0x1AFFFFFF, 0x26D8EEFF }, new float[] { 0f, 0.5f, 1f }, Shader.TileMode.CLAMP));
             c.drawCircle(cx, cy, discR, p);
+            p.setShader(null);
             Paint ring = new Paint(Paint.ANTI_ALIAS_FLAG);
             ring.setStyle(Paint.Style.STROKE);
-            ring.setStrokeWidth(Math.max(1.5f, m * 0.006f));
-            ring.setColor(0x38FFFFFF);
-            c.drawCircle(cx, cy, discR, ring);
+            float sw = Math.max(1.5f, m * 0.007f);
+            ring.setStrokeWidth(sw * 1.6f);
+            ring.setShader(new LinearGradient(cx - discR, cy - discR, cx + discR, cy + discR,
+                    new int[] { 0x4DC8F0FF, 0x0DFFFFFF, 0x1AE8B8FF, 0x3DFFD6F6 },
+                    new float[] { 0f, 0.35f, 0.72f, 1f }, Shader.TileMode.CLAMP));
+            c.drawCircle(cx, cy, discR - sw * 1.8f, ring);
+            ring.setStrokeWidth(sw);
+            ring.setShader(new LinearGradient(cx - discR, cy - discR, cx + discR, cy + discR,
+                    new int[] { 0xF2FFFFFF, 0x8FC8F0FF, 0x33FFFFFF, 0x70E0C8FF, 0xC2FFFFFF },
+                    new float[] { 0f, 0.18f, 0.48f, 0.80f, 1f }, Shader.TileMode.CLAMP));
+            c.drawCircle(cx, cy, discR - sw * 0.5f, ring);
             drawGlyph(ctx, c, glyphRes, cx, cy, discR * 1.05f, 0xF0);
 
             if (appIcon != null) {

@@ -101,7 +101,7 @@ public final class StageArt {
         request(key, cb, new Producer() {
             @Override
             public Bitmap make() {
-                Bitmap b = DockIconFactory.getWideAppBanner(ctx, pkg, label, w, h, Math.max(2, h / 7));
+                Bitmap b = DockIconFactory.getAppThumb(ctx, pkg, label, w, h, Math.max(2, h / 7));
                 if (b == null) return null;
                 // Own copy: DockIconFactory's LRU may recycle its entry later.
                 return b.copy(Bitmap.Config.ARGB_8888, false);

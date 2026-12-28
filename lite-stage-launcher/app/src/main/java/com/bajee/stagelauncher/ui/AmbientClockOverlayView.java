@@ -35,6 +35,8 @@ public final class AmbientClockOverlayView extends FrameLayout {
     private Bitmap aerialBitmap;
     private Bitmap customBackdrop; // not owned (the HD wallpaper); never recycled here
     private boolean active = false;
+    private boolean decoding = false;
+    private int decodeGen = 0;
 
     public AmbientClockOverlayView(Context ctx, UiScale ui) {
         super(ctx);
@@ -79,7 +81,7 @@ public final class AmbientClockOverlayView extends FrameLayout {
         bottomLeft.addView(cityView, clp);
 
         weatherView = new TextView(ctx);
-        weatherView.setText("Kutus \u00B7 23\u00B0 \u00B7 Clear sky");
+        weatherView.setText("");
         weatherView.setTextColor(0xE2FFFFFF);
         weatherView.setTypeface(Typeface.create("sans-serif", Typeface.NORMAL));
         ui.textSize(weatherView, 14.5f);
@@ -109,7 +111,9 @@ public final class AmbientClockOverlayView extends FrameLayout {
         }
         if (snap != null) {
             cityView.setText(!TextUtils.isEmpty(snap.cityLabel) ? snap.cityLabel : "Kutus");
-            weatherView.setText(!TextUtils.isEmpty(snap.weatherLine) ? snap.weatherLine : "Kutus \u00B7 23\u00B0 \u00B7 Clear sky");
+            // City already sits on the line above: show just temperature and condition here
+            String cond = !TextUtils.isEmpty(snap.conditionText) ? snap.conditionText : "";
+            weatherView.setText(snap.tempCelsius + "\u00B0" + (cond.isEmpty() ? "" : "  \u00B7  " + cond));
             if (snap.musicPlaying && !TextUtils.isEmpty(snap.nowPlayingTitle)) {
                 String artist = !TextUtils.isEmpty(snap.nowPlayingArtist) ? (" \u00B7 " + snap.nowPlayingArtist) : "";
                 musicLineView.setText("\u266B  " + snap.nowPlayingTitle + artist);
@@ -173,6 +177,7 @@ public final class AmbientClockOverlayView extends FrameLayout {
     }
 
     public void releaseBitmap() {
+        decodeGen++; // any decode still in flight is dropped
         aerialBackdrop.setImageDrawable(null);
         if (aerialBitmap != null && !aerialBitmap.isRecycled()) {
             aerialBitmap.recycle();
@@ -182,6 +187,8 @@ public final class AmbientClockOverlayView extends FrameLayout {
 
     private void ensureAerialLoaded() {
         if (customBackdrop != null && !customBackdrop.isRecycled()) {
+            aerialBackdrop.animate().cancel();
+            aerialBackdrop.setAlpha(1f);
             aerialBackdrop.setImageBitmap(customBackdrop);
             if (aerialBitmap != null && !aerialBitmap.isRecycled()) {
                 aerialBitmap.recycle();
@@ -190,21 +197,53 @@ public final class AmbientClockOverlayView extends FrameLayout {
             return;
         }
         if (aerialBitmap != null && !aerialBitmap.isRecycled()) {
+            aerialBackdrop.setAlpha(1f);
             aerialBackdrop.setImageBitmap(aerialBitmap);
             return;
         }
-        BitmapFactory.Options opts = new BitmapFactory.Options();
-        opts.inPreferredConfig = Bitmap.Config.RGB_565;
+        if (decoding) return;
+        // The aerial is a big JPEG: decode it off the UI thread, then fade it in under the clock
+        decoding = true;
+        final int gen = ++decodeGen;
+        final android.content.res.Resources res = getResources();
         try {
-            aerialBitmap = BitmapFactory.decodeResource(getResources(), R.drawable.ambient_aerial, opts);
-        } catch (Throwable ignored) {}
-        if (aerialBitmap == null) {
-            try {
-                aerialBitmap = BitmapFactory.decodeResource(getResources(), R.drawable.wallpaper_default, opts);
-            } catch (Throwable ignored) {}
-        }
-        if (aerialBitmap != null) {
-            aerialBackdrop.setImageBitmap(aerialBitmap);
+            new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    Bitmap b = null;
+                    BitmapFactory.Options opts = new BitmapFactory.Options();
+                    opts.inPreferredConfig = Bitmap.Config.RGB_565;
+                    try {
+                        b = BitmapFactory.decodeResource(res, R.drawable.ambient_aerial, opts);
+                    } catch (Throwable ignored) { }
+                    if (b == null) {
+                        try {
+                            b = BitmapFactory.decodeResource(res, R.drawable.wallpaper_default, opts);
+                        } catch (Throwable ignored) { }
+                    }
+                    final Bitmap out = b;
+                    post(new Runnable() {
+                        @Override
+                        public void run() {
+                            decoding = false;
+                            if (out == null) return;
+                            if (gen != decodeGen || (customBackdrop != null && !customBackdrop.isRecycled())) {
+                                out.recycle();
+                                return;
+                            }
+                            if (aerialBitmap != null && aerialBitmap != out && !aerialBitmap.isRecycled()) {
+                                aerialBitmap.recycle();
+                            }
+                            aerialBitmap = out;
+                            aerialBackdrop.setImageBitmap(out);
+                            aerialBackdrop.setAlpha(0f);
+                            aerialBackdrop.animate().alpha(1f).setDuration(320L).setInterpolator(UiScale.SOFT_EASE).start();
+                        }
+                    });
+                }
+            }, "stage-aerial").start();
+        } catch (Throwable t) {
+            decoding = false;
         }
     }
 }

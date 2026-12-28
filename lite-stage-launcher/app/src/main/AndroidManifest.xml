@@ -8,6 +8,12 @@
     <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
     <!-- Optional (pm grant): lets Stage self-enable its Now Playing notification listener, like Lite Home -->
     <uses-permission android:name="android.permission.WRITE_SECURE_SETTINGS" />
+    <!-- AirPods proximity pop-up (svc.AirPodsMonitor), same set as Lite Home -->
+    <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30" />
+    <uses-permission android:name="android.permission.BLUETOOTH_ADMIN" android:maxSdkVersion="30" />
+    <uses-permission android:name="android.permission.BLUETOOTH_SCAN" android:usesPermissionFlags="neverForLocation" />
+    <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
 
     <uses-feature android:name="android.software.leanback" android:required="false" />
     <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
@@ -22,7 +28,21 @@
         android:enableOnBackInvokedCallback="false"
         android:hardwareAccelerated="true">
 
-        <!-- MediaSession reader for live Now Playing metadata (no accessibility service in Stage) -->
+        <!-- Global CH+ / CH- brightness, hold-Back Home, boot guard, AirPods pop-up (ported from Lite Home) -->
+        <service
+            android:name=".svc.BrightnessKeyService"
+            android:label="@string/brightness_service_label"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/brightness_service_config" />
+        </service>
+
+        <!-- MediaSession reader for Now Playing; also hosts the accessibility watchdog -->
         <service
             android:name=".data.StageMediaListener"
             android:label="@string/media_listener_label"

@@ -52,6 +52,8 @@ public final class QuickMenuOverlayView extends FrameLayout {
     private final List<LinearLayout> rowViews = new ArrayList<LinearLayout>();
     private final List<TextView> rowTitleViews = new ArrayList<TextView>();
     private final List<TextView> rowBadgeViews = new ArrayList<TextView>();
+    private final List<LiquidGlass.GlassDrawable> rowIdleBg = new ArrayList<LiquidGlass.GlassDrawable>();
+    private final List<LiquidGlass.GlassDrawable> rowFocusBg = new ArrayList<LiquidGlass.GlassDrawable>();
 
     private boolean open = false;
     private int selectedIdx = 0;
@@ -67,7 +69,9 @@ public final class QuickMenuOverlayView extends FrameLayout {
 
         LinearLayout card = new LinearLayout(ctx);
         card.setOrientation(LinearLayout.VERTICAL);
-        card.setBackground(ui.roundedBox(24f, 0xF5131824, 1.3f, 0x33FFFFFF));
+        card.setBackground(LiquidGlass.surface(ui, 24f, 0.86f, 0.06f, true));
+        card.setClipChildren(false);
+        card.setClipToPadding(false);
         int pad = ui.s(26f);
         card.setPadding(pad, ui.s(22f), pad, ui.s(18f));
         LayoutParams clp = new LayoutParams(ui.s(540f), LayoutParams.WRAP_CONTENT, Gravity.CENTER);
@@ -98,6 +102,7 @@ public final class QuickMenuOverlayView extends FrameLayout {
 
         rowsContainer = new LinearLayout(ctx);
         rowsContainer.setOrientation(LinearLayout.VERTICAL);
+        rowsContainer.setClipChildren(false);
         card.addView(rowsContainer, new LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
 
         moreDown = new TextView(ctx);
@@ -229,6 +234,8 @@ public final class QuickMenuOverlayView extends FrameLayout {
         blp.leftMargin = ui.s(10f);
         row.addView(bv, blp);
 
+        rowIdleBg.add(LiquidGlass.card(ui, 13f));
+        rowFocusBg.add(LiquidGlass.tinted(ui, 13f, LiquidGlass.ICE));
         rowViews.add(row);
         rowTitleViews.add(tv);
         rowBadgeViews.add(bv);
@@ -254,10 +261,10 @@ public final class QuickMenuOverlayView extends FrameLayout {
                 bv.setVisibility(VISIBLE);
                 bv.setText(it.badge);
             }
-            row.setBackground(ui.roundedBox(13f, f ? 0xFFF2C138 : 0x661C2332, f ? 0f : 1f, 0x22FFFFFF));
-            tv.setTextColor(f ? 0xFF0B0E14 : 0xF2FFFFFF);
-            bv.setBackground(ui.roundedBox(9f, f ? 0x24000000 : 0x33FFFFFF, 0f, 0));
-            bv.setTextColor(f ? 0xFF0B0E14 : 0xCCFFFFFF);
+            row.setBackground(f ? rowFocusBg.get(i) : rowIdleBg.get(i));
+            tv.setTextColor(f ? Color.WHITE : 0xEBFFFFFF);
+            bv.setBackground(ui.roundedBox(9f, f ? 0x33FFFFFF : 0x22FFFFFF, 0.8f, f ? 0x66FFFFFF : 0x22FFFFFF));
+            bv.setTextColor(f ? 0xFFFFE08A : 0xCCFFFFFF);
         }
         moreUp.setVisibility(firstVisible > 0 ? VISIBLE : INVISIBLE);
         moreDown.setVisibility(firstVisible + MAX_VISIBLE < items.size() ? VISIBLE : INVISIBLE);

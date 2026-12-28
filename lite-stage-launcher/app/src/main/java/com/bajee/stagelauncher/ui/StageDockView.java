@@ -11,6 +11,7 @@ import android.graphics.Typeface;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.Process;
+import android.os.SystemClock;
 import android.view.View;
 
 import com.bajee.stagelauncher.model.StageModels;
@@ -63,6 +64,9 @@ public final class StageDockView extends View {
     private final Listener listener;
     private final List<StageModels.DockItem> items = new ArrayList<StageModels.DockItem>();
     private final List<Bitmap> icons = new ArrayList<Bitmap>();
+    /** uptimeMillis when each icon finished baking (0 = was cached, no fade-in). */
+    private long[] appearAt = new long[0];
+    private static final long APPEAR_MS = 260L;
 
     private int selectedIndex = 0;
     private boolean dockHasFocus = true;
@@ -72,14 +76,23 @@ public final class StageDockView extends View {
     private ValueAnimator slideAnimator;
 
     private final Paint bitmapPaint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
-    private final Paint ringFillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-    private final Paint ringStrokePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint shadowPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-    private final Paint haloPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint placeholderPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint placeholderRim = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint labelPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final RectF dstRect = new RectF();
     private final RectF ringRect = new RectF();
+    private final RectF shadowRect = new RectF();
+
+    /** Liquid Glass focus frame around the centre icon, tinted with the selected app's colour. */
+    private final LiquidGlass.Painter focusGlass;
+    /** Dimmer, untinted frame while focus is up in the stage. */
+    private final LiquidGlass.Painter restGlass;
+    private int frameTint = LiquidGlass.ICE;
+
+    /** Selection "pop": 0..1 bump right after the wheel settles on a new app. */
+    private float popT = 1f;
+    private ValueAnimator popAnimator;
 
     public StageDockView(Context ctx, UiScale ui, Listener listener) {
         super(ctx);
@@ -89,18 +102,18 @@ public final class StageDockView extends View {
         setFocusable(false); // StageActivity choreographs D-pad explicitly with zero Android focus leaks
         setClickable(true);
 
-        ringFillPaint.setStyle(Paint.Style.FILL);
-        ringStrokePaint.setStyle(Paint.Style.STROKE);
-        ringStrokePaint.setStrokeWidth(ui.vPx(2.0f));
-
         shadowPaint.setStyle(Paint.Style.FILL);
-        shadowPaint.setColor(0x44000000);
-
-        haloPaint.setStyle(Paint.Style.STROKE);
-        haloPaint.setStrokeWidth(ui.vPx(3.5f));
+        shadowPaint.setColor(0xFF000000);
 
         placeholderPaint.setStyle(Paint.Style.FILL);
-        placeholderPaint.setColor(0x33FFFFFF);
+        placeholderPaint.setColor(0x2EFFFFFF);
+        placeholderRim.setStyle(Paint.Style.STROKE);
+        placeholderRim.setStrokeWidth(ui.vPx(1f));
+        placeholderRim.setColor(0x40FFFFFF);
+
+        focusGlass = new LiquidGlass.Painter(LiquidGlass.TINTED, ui.unit, 0.5f, 0.2f);
+        focusGlass.setTint(frameTint);
+        restGlass = new LiquidGlass.Painter(LiquidGlass.SURFACE, ui.unit, 0.36f, 0.22f).shadow(false);
 
         labelPaint.setColor(Color.WHITE);
         labelPaint.setTypeface(Typeface.create("sans-serif", Typeface.BOLD));
@@ -120,6 +133,7 @@ public final class StageDockView extends View {
                 icons.add(DockIconFactory.peekDockSquircle(di)); // cache hit or null (baked async below)
             }
         }
+        appearAt = new long[items.size()];
         if (items.isEmpty()) {
             selectedIndex = 0;
         } else {
@@ -139,7 +153,34 @@ public final class StageDockView extends View {
             }
         }
         scheduleMissingIcons();
+        updateFrameTint();
         invalidate();
+    }
+
+    /** Picks the focus-frame tint from the selected app's icon colour (cache only, never renders). */
+    private void updateFrameTint() {
+        StageModels.DockItem cur = getSelectedItem();
+        int accent = DockIconFactory.peekDockAccent(cur, LiquidGlass.ICE);
+        int t = LiquidGlass.glassTint(accent);
+        if (t != frameTint) {
+            frameTint = t;
+            focusGlass.setTint(t);
+        }
+    }
+
+    private void startPop() {
+        if (popAnimator != null) popAnimator.cancel();
+        popAnimator = ValueAnimator.ofFloat(0f, 1f);
+        popAnimator.setDuration(320L);
+        popAnimator.setInterpolator(UiScale.SOFT_EASE);
+        popAnimator.addUpdateListener(new ValueAnimator.AnimatorUpdateListener() {
+            @Override
+            public void onAnimationUpdate(ValueAnimator animation) {
+                popT = (Float) animation.getAnimatedValue();
+                invalidate();
+            }
+        });
+        popAnimator.start();
     }
 
     /** Bakes missing squircles off the UI thread, nearest-to-centre first, then swaps them in. */
@@ -171,6 +212,8 @@ public final class StageDockView extends View {
                                 if (gen != bakeGeneration) return;
                                 if (idx < items.size() && items.get(idx) == item && idx < icons.size()) {
                                     icons.set(idx, result);
+                                    if (idx < appearAt.length) appearAt[idx] = SystemClock.uptimeMillis();
+                                    if (idx == selectedIndex) updateFrameTint();
                                     invalidate();
                                 }
                             }
@@ -211,6 +254,7 @@ public final class StageDockView extends View {
         int wrapped = ((index % n) + n) % n;
         this.selectedIndex = wrapped;
         this.animSlotOffset = 0f;
+        updateFrameTint();
         invalidate();
         if (notify && listener != null) {
             listener.onDockItemSelected(selectedIndex, items.get(selectedIndex));
@@ -240,6 +284,8 @@ public final class StageDockView extends View {
             }
         });
         slideAnimator.start();
+        updateFrameTint();
+        startPop();
 
         if (listener != null) {
             listener.onDockItemSelected(selectedIndex, items.get(selectedIndex));
@@ -260,7 +306,7 @@ public final class StageDockView extends View {
         if (n == 0) return;
 
         float cx = getWidth() * 0.5f;
-        float iconCenterY = ui.vPx(55f); // Leaves room for 106vdp outer ring (y=2..108) + label at y=126
+        float iconCenterY = ui.vPx(55f); // Leaves room for the glass frame (y=3..107) + label at y=127
 
         float heroSize = ui.vPx(88f);
         float nearSize = ui.vPx(64f);
@@ -270,9 +316,14 @@ public final class StageDockView extends View {
         // and shrink as they turn away, and the selected app is always at the front.
         float wheelR = ui.vPx(WHEEL_RADIUS);
         float wheelDrop = ui.vPx(WHEEL_DROP);
+        long now = SystemClock.uptimeMillis();
+        boolean animating = false;
+
+        // Selection pop: hero swells ~4% and settles (sin bump), frame glow brightens with it
+        float bump = (float) Math.sin(Math.PI * Math.min(1f, popT));
 
         // Draw outer slots first, center slot last so hero always sits cleanly on top
-        int[] drawOrder = { -5, 5, -4, 4, -3, 3, -2, 2, -1, 1, 0 };
+        int[] drawOrder = DRAW_ORDER;
 
         for (int rel : drawOrder) {
             // If fewer than 5 items exist, avoid drawing duplicate wrap copies beyond available count
@@ -292,68 +343,76 @@ public final class StageDockView extends View {
             float slotY = iconCenterY + wheelDrop * (1f - depth);
             float size = computeSize(absPos, heroSize, nearSize, farSize);
             float alphaF = computeAlpha(absPos);
+            if (!dockHasFocus) alphaF *= 0.86f;
 
-            float half = size * 0.5f;
-            dstRect.set(slotX - half, slotY - half, slotX + half, slotY + half);
-
-            // Outer rounded-square glass halo frame around the center slot (exact @scubchris dock signature!)
-            if (absPos < 0.65f) {
-                float ringFactor = 1f - (absPos / 0.65f);
-                float ringPad = ui.vPx(8.5f);
-                ringRect.set(
-                        dstRect.left - ringPad,
-                        dstRect.top - ringPad,
-                        dstRect.right + ringPad,
-                        dstRect.bottom + ringPad);
-                float ringRadius = ui.vPx(26f);
-
-                int fillAlpha = Math.round((dockHasFocus ? 0x8C : 0x55) * ringFactor);
-                int strokeAlpha = Math.round((dockHasFocus ? 0xF0 : 0x5C) * ringFactor);
-
-                // Soft outer glow halo (two wide low-alpha strokes, no blur filters)
-                if (dockHasFocus) {
-                    float g = ui.vPx(1.6f); // stays inside the view top edge (ring top sits at y=2.5vdp)
-                    haloPaint.setColor((Math.round(0x30 * ringFactor) << 24) | 0x00FFFFFF);
-                    canvas.drawRoundRect(ringRect.left - g, ringRect.top - g, ringRect.right + g, ringRect.bottom + g,
-                            ringRadius + g, ringRadius + g, haloPaint);
+            // Fade + scale in once the icon finishes baking (no hard pop-in)
+            float appear = 1f;
+            long t0 = (idx < appearAt.length) ? appearAt[idx] : 0L;
+            if (bmp != null && t0 > 0L) {
+                float t = (now - t0) / (float) APPEAR_MS;
+                if (t < 1f) {
+                    appear = 1f - (1f - t) * (1f - t) * (1f - t);
+                    animating = true;
+                } else {
+                    appearAt[idx] = 0L;
                 }
-
-                // Dark smoked-glass plate behind the hero icon (as in the reference dock)
-                ringFillPaint.setColor((fillAlpha << 24) | 0x000A0C12);
-                canvas.drawRoundRect(ringRect, ringRadius, ringRadius, ringFillPaint);
-
-                ringStrokePaint.setColor((strokeAlpha << 24) | 0x00FFFFFF);
-                canvas.drawRoundRect(ringRect, ringRadius, ringRadius, ringStrokePaint);
             }
 
-            // Soft contact shadow under squircle
-            float shadowR = size * 0.24f;
-            shadowPaint.setAlpha(Math.round(95 * alphaF));
-            canvas.drawRoundRect(
-                    dstRect.left + ui.vPx(1f),
-                    dstRect.top + ui.vPx(4f),
-                    dstRect.right - ui.vPx(1f),
-                    dstRect.bottom + ui.vPx(5f),
-                    shadowR, shadowR, shadowPaint);
+            float heroness = Math.max(0f, 1f - absPos / 0.65f); // 1 at the centre, 0 by 0.65 slots out
+            if (heroness > 0f && dockHasFocus) size *= 1f + 0.045f * bump * heroness;
+            float drawSize = size * (0.90f + 0.10f * appear);
+
+            float half = drawSize * 0.5f;
+            dstRect.set(slotX - half, slotY - half, slotX + half, slotY + half);
+
+            // Liquid Glass focus frame around the centre slot (tinted glass card + specular rim + glow)
+            if (heroness > 0f) {
+                float ringPad = ui.vPx(7.5f);
+                float sh = size * 0.5f;
+                ringRect.set(slotX - sh - ringPad, slotY - sh - ringPad, slotX + sh + ringPad, slotY + sh + ringPad);
+                float ringRadius = (size + ringPad * 2f) * 0.27f;
+                if (dockHasFocus) {
+                    focusGlass.draw(canvas, ringRect, ringRadius, heroness * (0.86f + 0.14f * bump));
+                } else {
+                    restGlass.draw(canvas, ringRect, ringRadius, heroness * 0.75f);
+                }
+            }
+
+            // Soft contact shadow under the squircle: two stacked plates (no blur)
+            float shadowR = drawSize * 0.26f;
+            float sa = alphaF * appear;
+            shadowRect.set(dstRect.left + drawSize * 0.04f, dstRect.top + drawSize * 0.10f,
+                    dstRect.right - drawSize * 0.04f, dstRect.bottom + drawSize * 0.07f);
+            shadowPaint.setAlpha(Math.round(46 * sa));
+            canvas.drawRoundRect(shadowRect, shadowR, shadowR, shadowPaint);
+            shadowRect.set(dstRect.left + drawSize * 0.01f, dstRect.top + drawSize * 0.04f,
+                    dstRect.right - drawSize * 0.01f, dstRect.bottom + drawSize * 0.025f);
+            shadowPaint.setAlpha(Math.round(52 * sa));
+            canvas.drawRoundRect(shadowRect, shadowR, shadowR, shadowPaint);
 
             if (bmp != null) {
-                bitmapPaint.setAlpha(Math.round(255 * alphaF));
+                bitmapPaint.setAlpha(Math.round(255 * alphaF * appear));
                 canvas.drawBitmap(bmp, null, dstRect, bitmapPaint);
             } else {
-                // Still baking: frosted squircle placeholder (never an empty gap in the carousel)
-                placeholderPaint.setAlpha(Math.round(0x40 * alphaF));
+                // Still baking: frosted glass squircle placeholder (never an empty gap in the carousel)
+                placeholderPaint.setAlpha(Math.round(0x2E * alphaF));
                 canvas.drawRoundRect(dstRect, shadowR, shadowR, placeholderPaint);
+                placeholderRim.setAlpha(Math.round(0x40 * alphaF));
+                canvas.drawRoundRect(dstRect, shadowR, shadowR, placeholderRim);
             }
         }
 
-        // Crisp centered app label underneath center hero ring
+        // Crisp centered app label underneath the centre icon
         StageModels.DockItem current = items.get(selectedIndex);
         if (current != null && current.label != null) {
             float labelAlpha = Math.max(0.25f, 1f - Math.abs(animSlotOffset) * 0.85f);
-            labelPaint.setAlpha(Math.round((dockHasFocus ? 255 : 210) * labelAlpha));
+            labelPaint.setAlpha(Math.round((dockHasFocus ? 255 : 200) * labelAlpha));
             canvas.drawText(current.label, cx, ui.vPx(127f), labelPaint);
         }
+        if (animating) postInvalidateOnAnimation();
     }
+
+    private static final int[] DRAW_ORDER = { -5, 5, -4, 4, -3, 3, -2, 2, -1, 1, 0 };
 
     /** Angle between neighbouring icons on the wheel, radius and how far the sides sink (virtual dp). */
     private static final float WHEEL_STEP_RAD = (float) Math.toRadians(23.0);

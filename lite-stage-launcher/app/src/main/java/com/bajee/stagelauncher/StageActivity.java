@@ -79,7 +79,8 @@ import java.util.Map;
 public class StageActivity extends Activity implements StageDataHub.Listener {
 
     private static final long IDLE_AMBIENT_TIMEOUT_MS = 90_000L;
-    private static final long WASH_DEBOUNCE_MS = 130L;
+    private static final long WASH_DEBOUNCE_MS = 150L;
+    private static final long WASH_FADE_MS = 360L;
     private static final long STAGE_BIND_DEBOUNCE_MS = 75L;
     private static final long KEY_REPEAT_THROTTLE_MS = 68L;
 
@@ -87,6 +88,8 @@ public class StageActivity extends Activity implements StageDataHub.Listener {
     private static final String KEY_USER_NAME = "user_name";
     private static final String KEY_BG_MODE = "bg_mode";
     private static final String KEY_AMBIENT_WALL = "ambient_wallpaper";
+    /** One-time switch to the video colour wash as the default background (2026-12-28). */
+    private static final String KEY_BG_WASH_DEFAULT_V2 = "bg_wash_default_v2";
 
     private static final int BG_WASH = 0;
     private static final int BG_WALL_WASH = 1;
@@ -113,6 +116,7 @@ public class StageActivity extends Activity implements StageDataHub.Listener {
     private ImageView washBgB;
     private boolean washAOnTop = true;
     private String currentWashKey = "";
+    private String washWantedKey = "";
 
     private FrameLayout cinemaBackdropLayer;
     private ImageView heroBgA;
@@ -160,7 +164,7 @@ public class StageActivity extends Activity implements StageDataHub.Listener {
         @Override
         public void run() {
             if (pendingDockItem != null) {
-                crossfadeWash(pendingDockItem.primaryTint, pendingDockItem.secondaryTint);
+                crossfadeWash(pendingDockItem);
             }
         }
     };
@@ -216,6 +220,7 @@ public class StageActivity extends Activity implements StageDataHub.Listener {
         requestWindowFeature(Window.FEATURE_NO_TITLE);
         ui = new UiScale(this);
         uiPrefs = getSharedPreferences(PREFS_UI, MODE_PRIVATE);
+        migrateBackgroundDefault();
 
         FrameLayout root = buildStageHierarchy();
         setContentView(root);
@@ -292,6 +297,8 @@ public class StageActivity extends Activity implements StageDataHub.Listener {
 
     @Override
     protected void onResume() {
+        com.bajee.stagelauncher.svc.BrightnessKeyService.setLauncherResumed(true);
+        try { com.bajee.stagelauncher.svc.A11yWatchdog.check(this); } catch (Throwable ignored) { }
         super.onResume();
         isResumed = true;
         stoppedSinceResume = false;
@@ -314,6 +321,7 @@ public class StageActivity extends Activity implements StageDataHub.Listener {
 
     @Override
     protected void onPause() {
+        com.bajee.stagelauncher.svc.BrightnessKeyService.setLauncherResumed(false);
         isResumed = false;
         handler.removeCallbacks(minuteClockTicker);
         handler.removeCallbacks(idleAmbientRunnable);
@@ -353,6 +361,7 @@ public class StageActivity extends Activity implements StageDataHub.Listener {
             if (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
                 DockIconFactory.clearCache();
                 StageArt.clear();
+                AmbientWashGenerator.trimCache();
                 boundStageSig = "";
                 dockSignature = "";
                 if (ambientOverlay != null && !ambientOverlay.isAmbientVisible()) {
@@ -399,9 +408,11 @@ public class StageActivity extends Activity implements StageDataHub.Listener {
         washLayer = new FrameLayout(this);
         root.addView(washLayer, fullLp);
 
+        // Wash bitmaps are 320x180 RGB_565, baked off the UI thread and scaled up with filtering
         washBgA = new ImageView(this);
         washBgA.setScaleType(ImageView.ScaleType.FIT_XY);
-        washBgA.setImageBitmap(AmbientWashGenerator.getWashBitmap(0xFF8A2232, 0xFF3E4A1E));
+        washBgA.setAlpha(0f);
+        washBgA.setVisibility(View.INVISIBLE);
         washLayer.addView(washBgA, fullLp);
 
         washBgB = new ImageView(this);
@@ -510,8 +521,10 @@ public class StageActivity extends Activity implements StageDataHub.Listener {
                 handleHeaderAction(action);
             }
         });
+        // Covers the top band (y 0..40) plus the right status column (clock, date, status card
+        // and its tooltip, down to y ~190). Transparent: draws only its own glass pieces.
         FrameLayout.LayoutParams hLp = new FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT, ui.s(72f), Gravity.TOP);
+                FrameLayout.LayoutParams.MATCH_PARENT, ui.s(200f), Gravity.TOP);
         root.addView(header, hLp);
 
         // 6. Bottom centred carousel dock
@@ -531,32 +544,11 @@ public class StageActivity extends Activity implements StageDataHub.Listener {
         dockLp.bottomMargin = ui.s(16f);
         root.addView(dockView, dockLp);
 
-        // 7. Clock + date, top right, always
-        LinearLayout clockCol = new LinearLayout(this);
-        clockCol.setOrientation(LinearLayout.VERTICAL);
-        clockCol.setGravity(Gravity.RIGHT);
-        FrameLayout.LayoutParams trLp = new FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT,
-                Gravity.TOP | Gravity.RIGHT);
-        trLp.topMargin = ui.s(46f); // sits just under the top-right quick actions cluster
-        trLp.rightMargin = ui.s(30f);
-        root.addView(clockCol, trLp);
-
-        topClockView = new TextView(this);
-        topClockView.setTextColor(Color.WHITE);
-        topClockView.setTypeface(Typeface.create("sans-serif", Typeface.BOLD));
-        topClockView.setIncludeFontPadding(false);
-        topClockView.setLetterSpacing(-0.02f);
-        ui.textSize(topClockView, 29f);
-        topClockView.setShadowLayer(ui.vPx(8f), 0f, ui.vPx(2f), 0xBB000000);
-        clockCol.addView(topClockView);
-
-        topDateView = new TextView(this);
-        topDateView.setTextColor(0xB8FFFFFF);
-        topDateView.setTypeface(Typeface.create("sans-serif", Typeface.NORMAL));
-        ui.textSize(topDateView, 12.5f);
-        topDateView.setShadowLayer(ui.vPx(6f), 0f, ui.vPx(1.5f), 0xAA000000);
-        clockCol.addView(topDateView);
+        // 7. Clock + date, top right, always. They live in the header's right status column
+        // (under the quick actions, above the RAM / internet card) so the whole column shares
+        // one right edge; updateClocks() keeps writing to these two views.
+        topClockView = header.clockView();
+        topDateView = header.dateView();
 
         // 8. All Apps drawer
         allAppsDrawer = new AllAppsDrawerView(this, ui, new AllAppsDrawerView.Listener() {
@@ -635,7 +627,7 @@ public class StageActivity extends Activity implements StageDataHub.Listener {
         StageModels.DockItem selected = dockView.getSelectedItem();
         if (selected != null) {
             pendingDockItem = selected;
-            crossfadeWash(selected.primaryTint, selected.secondaryTint);
+            crossfadeWash(selected);
             commitStageForDockItem(selected, animateTransition);
         }
         if (dataHub != null) applySystemSnapshot(dataHub.getSystemSnapshot());
@@ -831,6 +823,9 @@ public class StageActivity extends Activity implements StageDataHub.Listener {
         // Every card shows real app art (no placeholder glyph cards): the selected app first,
         // then the next apps in the dock. App options stay on MENU and the secondary pill.
         List<StageModels.BentoCard> top = new ArrayList<StageModels.BentoCard>(3);
+        // This app is the one playing: its live session (real cover, title) leads its own stage
+        StageModels.BentoCard live = (dataHub != null && !pkg.isEmpty()) ? dataHub.buildNowPlayingCard(pkg, tint) : null;
+        if (live != null) top.add(live);
         top.add(new StageModels.BentoCard("app_open_" + pkg, "OPEN", "Press OK to open", label,
                 "MENU for app options", null, pkg.isEmpty() ? null : appArt(pkg, label, tint),
                 "app:" + pkg, pkg, tint));
@@ -861,6 +856,7 @@ public class StageActivity extends Activity implements StageDataHub.Listener {
                 }
             }
         }
+        if (top.size() > 3) top = new ArrayList<StageModels.BentoCard>(top.subList(0, 3));
         return new StageModels.BentoFeed("More in your dock", "App options", top, mini);
     }
 
@@ -869,7 +865,17 @@ public class StageActivity extends Activity implements StageDataHub.Listener {
     // =========================================================================
 
     private int bgMode() {
-        return uiPrefs != null ? uiPrefs.getInt(KEY_BG_MODE, BG_WALL_WASH) : BG_WALL_WASH;
+        int m = uiPrefs != null ? uiPrefs.getInt(KEY_BG_MODE, BG_WASH) : BG_WASH;
+        return (m < BG_WASH || m > BG_WALL) ? BG_WASH : m;
+    }
+
+    /** The vivid per-app colour wash (video look) becomes the default once; wallpaper stays an option. */
+    private void migrateBackgroundDefault() {
+        try {
+            if (uiPrefs != null && !uiPrefs.getBoolean(KEY_BG_WASH_DEFAULT_V2, false)) {
+                uiPrefs.edit().putInt(KEY_BG_MODE, BG_WASH).putBoolean(KEY_BG_WASH_DEFAULT_V2, true).apply();
+            }
+        } catch (Throwable ignored) { }
     }
 
     private boolean usesWallpaper() {
@@ -894,7 +900,7 @@ public class StageActivity extends Activity implements StageDataHub.Listener {
             washLayer.setVisibility(View.GONE);
         } else {
             washLayer.setVisibility(View.VISIBLE);
-            washLayer.setAlpha(m == BG_WALL_WASH ? 0.58f : 1f);
+            washLayer.setAlpha(m == BG_WALL_WASH ? 0.66f : 1f);
         }
         if (!usesWallpaper()) releaseWallpaper();
         if (announce) toast("Background: " + BG_LABELS[Math.max(0, Math.min(2, m))]);
@@ -942,29 +948,68 @@ public class StageActivity extends Activity implements StageDataHub.Listener {
         wallpaperBmp = null;
     }
 
-    private void crossfadeWash(int primaryTint, int secondaryTint) {
-        String key = primaryTint + ":" + secondaryTint;
+    /** Crossfades the background to the item's colour wash (baked off the UI thread, cached per app). */
+    private void crossfadeWash(final StageModels.DockItem item) {
+        if (item == null || washBgA == null) return;
+        final String key = AmbientWashGenerator.washKey(item);
         if (key.equals(currentWashKey)) return;
+        washWantedKey = key;
+        Bitmap ready = AmbientWashGenerator.peekWash(key);
+        if (ready != null) {
+            showWash(key, ready);
+        } else {
+            AmbientWashGenerator.requestWash(this, item, new AmbientWashGenerator.WashCallback() {
+                @Override
+                public void onWash(String k, Bitmap bmp) {
+                    // Only the latest selection wins: holding Left/Right never queues stale fades
+                    if (k.equals(washWantedKey) && !isFinishing()) showWash(k, bmp);
+                }
+            });
+        }
+        // Neighbours next, so moving one step along the dock is instant
+        try {
+            List<StageModels.DockItem> items = dataHub != null ? dataHub.getDockItems() : null;
+            if (items != null && dockView != null) {
+                AmbientWashGenerator.prebakeAround(this, items, dockView.getSelectedIndex(), 2);
+            }
+        } catch (Throwable ignored) { }
+    }
+
+    private void showWash(String key, Bitmap bmp) {
+        if (bmp == null || bmp.isRecycled() || key.equals(currentWashKey)) return;
+        boolean first = currentWashKey.isEmpty();
         currentWashKey = key;
-        Bitmap bmp = AmbientWashGenerator.getWashBitmap(primaryTint, secondaryTint);
-        final ImageView incoming = washAOnTop ? washBgB : washBgA;
-        final ImageView outgoing = washAOnTop ? washBgA : washBgB;
-        washAOnTop = !washAOnTop;
+        // The layer that is more visible right now stays underneath; the other fades in on top
+        float aAlpha = washBgA.getVisibility() == View.VISIBLE ? washBgA.getAlpha() : 0f;
+        float bAlpha = washBgB.getVisibility() == View.VISIBLE ? washBgB.getAlpha() : 0f;
+        final ImageView incoming = (aAlpha >= bAlpha) ? washBgB : washBgA;
+        final ImageView outgoing = (incoming == washBgA) ? washBgB : washBgA;
+        washAOnTop = (incoming == washBgA);
 
         incoming.animate().cancel();
         outgoing.animate().cancel();
         incoming.setImageBitmap(bmp);
         incoming.setVisibility(View.VISIBLE);
-        incoming.setAlpha(0f);
         incoming.bringToFront();
-
-        incoming.animate().alpha(1f).setDuration(260L).setInterpolator(UiScale.SOFT_EASE).start();
-        outgoing.animate().alpha(0f).setDuration(280L).setInterpolator(UiScale.SOFT_EASE)
+        if (first) {
+            incoming.setAlpha(0f);
+            incoming.animate().alpha(1f).setDuration(WASH_FADE_MS + 120L).setInterpolator(UiScale.SOFT_EASE).start();
+            outgoing.setAlpha(0f);
+            outgoing.setVisibility(View.INVISIBLE);
+            return;
+        }
+        incoming.setAlpha(0f);
+        // Outgoing stays opaque underneath while the new wash fades in (no dark dip mid-fade),
+        // then it is hidden: one full-screen layer less for the Mali-400.
+        incoming.animate().alpha(1f).setDuration(WASH_FADE_MS).setInterpolator(UiScale.SOFT_EASE)
                 .withEndAction(new Runnable() {
                     @Override
                     public void run() {
-                        // Fully faded layer is skipped entirely: one less full-screen pass on Mali-400
-                        if (outgoing.getAlpha() < 0.02f) outgoing.setVisibility(View.INVISIBLE);
+                        if (incoming.getAlpha() > 0.98f) {
+                            outgoing.setVisibility(View.INVISIBLE);
+                            outgoing.setAlpha(0f);
+                            outgoing.setImageDrawable(null);
+                        }
                     }
                 }).start();
     }
@@ -1101,7 +1146,8 @@ public class StageActivity extends Activity implements StageDataHub.Listener {
                 if (snap != null && !TextUtils.isEmpty(snap.nowPlayingArtist) && !TextUtils.isEmpty(title)) {
                     title = title + "  \u00B7  " + snap.nowPlayingArtist;
                 }
-                Bitmap art = dataHub != null ? dataHub.getNowPlayingArt() : null;
+                // Real cover only; when the session has none the pill shows the playing app's icon
+                Bitmap art = dataHub != null ? dataHub.getNowPlayingSessionArt() : null;
                 header.setNowPlaying(art, !TextUtils.isEmpty(pkg) ? appIcon(pkg) : null, playing, false,
                         !TextUtils.isEmpty(pkg) ? appLabel(pkg) : null, title);
             }
@@ -1565,8 +1611,7 @@ public class StageActivity extends Activity implements StageDataHub.Listener {
         } else if (item.mode == StageModels.StageMode.MEDIA_BENTO) {
             String id = item.id != null ? item.id : "";
             if ("youtube".equals(id) || "spotify".equals(id) || "eshare".equals(id)) {
-                StageModels.SystemSnapshot snap = dataHub != null ? dataHub.getSystemSnapshot() : null;
-                if ("spotify".equals(id) && snap != null && snap.musicPlaying) {
+                if ("spotify".equals(id) && dataHub != null && dataHub.isPlayingFrom(item.packageName)) {
                     executeHubAction("media:play_pause", item.packageName);
                 } else if (dataHub != null) {
                     dataHub.refreshAll();
@@ -1803,14 +1848,8 @@ public class StageActivity extends Activity implements StageDataHub.Listener {
                 }
             }
         }));
-        items.add(new QuickMenuOverlayView.Item("Open classic Lite Home", null, new Runnable() {
-            @Override
-            public void run() {
-                openClassicLiteHome();
-            }
-        }));
         quickMenuOverlay.show("Home Options",
-                "CH+/CH- brightness and hold-Back music guard keep working from Lite Home.", items);
+                "CH+/CH- brightness, hold Back for music and the AirPods pop-up run inside Lite Stage.", items);
     }
 
     private static String shortBgLabel(int m) {

@@ -106,21 +106,20 @@ public final class BentoStageView extends FrameLayout {
 
         // 1. Main Bento Frosted Dark Glass Container (width=924vdp, height=432vdp, top=40vdp)
         bentoBox = new FrameLayout(ctx);
-        // Smoked glass panel: faint lighter top edge fading into deep slate (single GradientDrawable, static)
-        GradientDrawable glass = new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
-                new int[] { 0xE21C2230, 0xE0121620, 0xE30C0F16 });
-        glass.setCornerRadius(ui.vPx(26f));
-        glass.setStroke(ui.s(1.2f), 0x33FFFFFF);
-        bentoBox.setBackground(glass);
+        // Liquid Glass panel (kaa Tinted dark): luminous top edge, deep smoked body that keeps text
+        // readable over the vivid per-app backdrop, chromatic bevel + specular rim, soft drop shadow.
+        bentoBox.setBackground(LiquidGlass.surface(ui, 26f, 0.70f, 0.05f, true));
         int pad = ui.s(18f);
         bentoBox.setPadding(pad, pad, pad, pad);
+        bentoBox.setClipChildren(false);
+        bentoBox.setClipToPadding(false);
         LayoutParams boxLp = new LayoutParams(ui.s(924f), ui.s(432f), Gravity.TOP | Gravity.CENTER_HORIZONTAL);
         boxLp.topMargin = ui.s(40f);
         addView(bentoBox, boxLp);
 
         // 2. Subtle thin white grabber bar right under Bento bottom edge (exact @scubchris signature detail!)
         View grabber = new View(ctx);
-        grabber.setBackground(ui.roundedBox(2f, 0x5CFFFFFF, 0f, 0));
+        grabber.setBackground(ui.roundedBox(2f, 0x8CFFFFFF, 0f, 0));
         LayoutParams grabLp = new LayoutParams(ui.s(44f), ui.s(3.5f), Gravity.TOP | Gravity.CENTER_HORIZONTAL);
         grabLp.topMargin = ui.s(478.5f);
         addView(grabber, grabLp);
@@ -129,12 +128,10 @@ public final class BentoStageView extends FrameLayout {
         pillsTray = new LinearLayout(ctx);
         pillsTray.setOrientation(LinearLayout.HORIZONTAL);
         pillsTray.setGravity(Gravity.CENTER_VERTICAL);
-        // Frosted capsule strip under the panel
-        GradientDrawable tray = new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
-                new int[] { 0x8A262D3C, 0x8A161A24 });
-        tray.setCornerRadius(ui.vPx(24f));
-        tray.setStroke(ui.s(1f), 0x38FFFFFF);
-        pillsTray.setBackground(tray);
+        // Liquid Glass capsule strip under the panel
+        pillsTray.setBackground(LiquidGlass.surface(ui, 22f, 0.56f, 0.24f, true));
+        pillsTray.setClipChildren(false);
+        pillsTray.setClipToPadding(false);
         int trayPad = ui.s(4f);
         pillsTray.setPadding(trayPad, trayPad, trayPad, trayPad);
         LayoutParams trayLp = new LayoutParams(LayoutParams.WRAP_CONTENT, ui.s(44f), Gravity.TOP | Gravity.CENTER_HORIZONTAL);
@@ -599,15 +596,24 @@ public final class BentoStageView extends FrameLayout {
         boolean p0 = (focusZone == ZONE_PILLS && focusCol == 0);
         boolean p1 = (focusZone == ZONE_PILLS && focusCol == 1);
 
-        primaryPill.setBackground(ui.roundedBox(20f, p0 ? 0xFFF2C138 : 0xF4FFFFFF, 0f, 0));
+        int tint = focusTint();
+        if (primaryIdleBg == null) {
+            primaryIdleBg = LiquidGlass.solidPill(ui, 18f, 0xF7FFFFFF, tint, false);
+            primaryFocusBg = LiquidGlass.solidPill(ui, 18f, 0xFFFFFFFF, tint, true);
+            secondaryFocusBg = LiquidGlass.tinted(ui, 18f, tint);
+        }
+        primaryFocusBg.setTint(tint);
+        secondaryFocusBg.setTint(tint);
+        primaryPill.setBackground(p0 ? primaryFocusBg : primaryIdleBg);
         primaryPill.setTextColor(0xFF0C0F16);
-        animateScale(primaryPill, p0 ? 1.05f : 1.0f);
+        animateScale(primaryPill, p0 ? 1.06f : 1.0f);
 
-        secondaryPill.setBackground(ui.roundedBox(20f, p1 ? 0xD82A3346 : 0x701B202C,
-                p1 ? 1.8f : 0f, p1 ? 0xFFFFFFFF : 0));
-        secondaryPill.setTextColor(p1 ? Color.WHITE : 0xD8FFFFFF);
-        animateScale(secondaryPill, p1 ? 1.05f : 1.0f);
+        secondaryPill.setBackground(p1 ? secondaryFocusBg : null);
+        secondaryPill.setTextColor(p1 ? Color.WHITE : 0xE6FFFFFF);
+        animateScale(secondaryPill, p1 ? 1.06f : 1.0f);
 
+        for (MediaFeatureCardView v : featureCardViews) v.setFocusTint(tint);
+        for (MediaMiniCardView v : miniCardViews) v.setFocusTint(tint);
         for (int i = 0; i < featureCardViews.size(); i++) {
             featureCardViews.get(i).setCardFocused(focusZone == ZONE_TOP && focusCol == i
                     && currentDockItem != null && currentDockItem.mode == StageModels.StageMode.MEDIA_BENTO);
@@ -628,6 +634,17 @@ public final class BentoStageView extends FrameLayout {
             appBannerViews.get(i).setTileFocused(focusZone == ZONE_BOTTOM && focusCol == i
                     && currentDockItem != null && currentDockItem.mode == StageModels.StageMode.ALL_APPS_BENTO);
         }
+    }
+
+    private LiquidGlass.GlassDrawable primaryIdleBg;
+    private LiquidGlass.GlassDrawable primaryFocusBg;
+    private LiquidGlass.GlassDrawable secondaryFocusBg;
+
+    /** Glass tint for focus = the selected app's own icon colour (falls back to its wash tint). */
+    private int focusTint() {
+        if (currentDockItem == null) return LiquidGlass.ICE;
+        int fb = currentDockItem.primaryTint != 0 ? currentDockItem.primaryTint : LiquidGlass.ICE;
+        return LiquidGlass.glassTint(DockIconFactory.peekDockAccent(currentDockItem, fb));
     }
 
     private static void animateScale(View v, float target) {
@@ -652,7 +669,10 @@ public final class BentoStageView extends FrameLayout {
         MediaFeatureCardView(Context ctx, UiScale ui) {
             super(ctx);
             this.ui = ui;
-            setBackground(ui.roundedBox(16f, 0xFF181D28, 1f, 0x1EFFFFFF));
+            setClipChildren(false);
+            setBackground(ui.roundedBox(16f, 0xFF181D28, 0f, 0));
+            idleRim = LiquidGlass.rim(ui, 16f);
+            focusRim = LiquidGlass.focusFrame(ui, 16f, LiquidGlass.ICE);
 
             artView = new ImageView(ctx);
             artView.setScaleType(ImageView.ScaleType.FIT_XY);
@@ -663,7 +683,7 @@ public final class BentoStageView extends FrameLayout {
             badgeView.setTypeface(Typeface.create("sans-serif", Typeface.BOLD));
             badgeView.setLetterSpacing(0.06f);
             ui.textSize(badgeView, 9.5f);
-            badgeView.setBackground(ui.roundedBox(9f, 0x9910141C, 1f, 0x2AFFFFFF));
+            badgeView.setBackground(LiquidGlass.surface(ui, 9f, 0.62f, 0.30f, false));
             badgeView.setPadding(ui.s(9f), ui.s(4f), ui.s(9f), ui.s(4f));
             LayoutParams blp = new LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.LEFT);
             blp.leftMargin = ui.s(13f);
@@ -705,9 +725,15 @@ public final class BentoStageView extends FrameLayout {
             bottomStack.addView(captionView, clp);
 
             borderOverlay = new View(ctx);
-            borderOverlay.setBackground(ui.roundedBox(16f, 0x00000000, 2.4f, 0xFFF2C138));
-            borderOverlay.setVisibility(GONE);
+            borderOverlay.setBackground(idleRim);
             addView(borderOverlay, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
+        }
+
+        private final LiquidGlass.GlassDrawable idleRim;
+        private final LiquidGlass.GlassDrawable focusRim;
+
+        void setFocusTint(int tint) {
+            focusRim.setTint(tint);
         }
 
         void bind(StageModels.BentoCard card, int wPx, int hPx) {
@@ -753,8 +779,8 @@ public final class BentoStageView extends FrameLayout {
         }
 
         void setCardFocused(boolean focused) {
-            borderOverlay.setVisibility(focused ? VISIBLE : GONE);
-            animateScale(this, focused ? 1.028f : 1.0f);
+            borderOverlay.setBackground(focused ? focusRim : idleRim);
+            animateScale(this, focused ? 1.03f : 1.0f);
         }
 
         private Bitmap buildPlaceholderCard(StageModels.BentoCard card, int w, int h, int rad) {
@@ -777,7 +803,9 @@ public final class BentoStageView extends FrameLayout {
             setOrientation(HORIZONTAL);
             setGravity(Gravity.CENTER_VERTICAL);
             setPadding(ui.s(8f), ui.s(6f), ui.s(10f), ui.s(6f));
-            setBackground(ui.roundedBox(12f, 0x881A202D, 1f, 0x1FFFFFFF));
+            idleBg = LiquidGlass.card(ui, 13f);
+            focusBg = LiquidGlass.tinted(ui, 13f, LiquidGlass.ICE);
+            setBackground(idleBg);
 
             thumbView = new ImageView(ctx);
             thumbView.setScaleType(ImageView.ScaleType.FIT_XY);
@@ -851,10 +879,16 @@ public final class BentoStageView extends FrameLayout {
             }
         }
 
+        private final LiquidGlass.GlassDrawable idleBg;
+        private final LiquidGlass.GlassDrawable focusBg;
+
+        void setFocusTint(int tint) {
+            focusBg.setTint(tint);
+        }
+
         void setCardFocused(boolean focused) {
-            setBackground(ui.roundedBox(12f, focused ? 0xCC263044 : 0x881A202D,
-                    focused ? 2.0f : 1.0f, focused ? 0xFFF2C138 : 0x1FFFFFFF));
-            animateScale(this, focused ? 1.035f : 1.0f);
+            setBackground(focused ? focusBg : idleBg);
+            animateScale(this, focused ? 1.04f : 1.0f);
         }
     }
 
@@ -875,6 +909,8 @@ public final class BentoStageView extends FrameLayout {
         private final RectF badgeRect = new RectF();
         private LinearGradient bgShader;
         private int shaderH = -1;
+        private final LiquidGlass.Painter idleGlass;
+        private final LiquidGlass.Painter focusGlass;
         private static final Typeface TF_BOLD = Typeface.create("sans-serif", Typeface.BOLD);
         private static final Typeface TF_REG = Typeface.create("sans-serif", Typeface.NORMAL);
 
@@ -885,6 +921,9 @@ public final class BentoStageView extends FrameLayout {
             strokePaint.setStyle(Paint.Style.STROKE);
             ringPaint.setStyle(Paint.Style.STROKE);
             ringPaint.setStrokeCap(Paint.Cap.ROUND);
+            idleGlass = new LiquidGlass.Painter(LiquidGlass.CARD, ui.unit, 0.5f, 0.2f).bodyScale(0f);
+            focusGlass = new LiquidGlass.Painter(LiquidGlass.TINTED, ui.unit, 0.5f, 0.2f).bodyScale(0.30f);
+            focusGlass.setTint(kind == 0 ? 0xFFFA114F : (kind == 1 ? 0xFFA4FF00 : 0xFF00F5EA));
         }
 
         void updateSnapshot(StageModels.SystemSnapshot s) {
@@ -918,9 +957,8 @@ public final class BentoStageView extends FrameLayout {
             bgPaint.setShader(bgShader);
             c.drawRoundRect(rect, rad, rad, bgPaint);
 
-            strokePaint.setStrokeWidth(ui.vPx(cardFocused ? 2.4f : 1.0f));
-            strokePaint.setColor(cardFocused ? 0xFFF2C138 : 0x24FFFFFF);
-            c.drawRoundRect(rect, rad, rad, strokePaint);
+            if (cardFocused) focusGlass.draw(c, rect, rad, 1f);
+            else idleGlass.draw(c, rect, rad, 1f);
 
             // Top-left pill badge
             String badge = (kind == 0) ? "MEMORY \u00B7 MALI-400" : (kind == 1 ? "DISPLAY \u00B7 KUTUS" : "NETWORK \u00B7 STORAGE");
@@ -1044,7 +1082,9 @@ public final class BentoStageView extends FrameLayout {
             setOrientation(HORIZONTAL);
             setGravity(Gravity.CENTER_VERTICAL);
             setPadding(ui.s(8f), ui.s(6f), ui.s(8f), ui.s(6f));
-            setBackground(ui.roundedBox(12f, 0x801A202D, 1f, 0x1FFFFFFF));
+            idleBg = LiquidGlass.card(ui, 13f);
+            focusBg = LiquidGlass.tinted(ui, 13f, LiquidGlass.glassTint(badgeColor));
+            setBackground(idleBg);
 
             ImageView iconBox = new ImageView(ctx);
             iconBox.setScaleType(ImageView.ScaleType.FIT_CENTER);
@@ -1092,10 +1132,12 @@ public final class BentoStageView extends FrameLayout {
                     Math.round(Color.blue(c) + (255 - Color.blue(c)) * t));
         }
 
+        private final LiquidGlass.GlassDrawable idleBg;
+        private final LiquidGlass.GlassDrawable focusBg;
+
         void setChipFocused(boolean focused) {
-            setBackground(ui.roundedBox(12f, focused ? 0xCC273248 : 0x801A202D,
-                    focused ? 2.0f : 1.0f, focused ? 0xFFF2C138 : 0x1FFFFFFF));
-            animateScale(this, focused ? 1.04f : 1.0f);
+            setBackground(focused ? focusBg : idleBg);
+            animateScale(this, focused ? 1.05f : 1.0f);
         }
     }
 
@@ -1109,16 +1151,21 @@ public final class BentoStageView extends FrameLayout {
         private final View focusBorder;
         private String boundPkg;
 
+        private final LiquidGlass.GlassDrawable idleRim;
+        private final LiquidGlass.GlassDrawable focusRim;
+
         AppBannerTileView(Context ctx, UiScale ui) {
             super(ctx);
-            setBackground(ui.roundedBox(13f, 0x33FFFFFF, 0f, 0));
+            setClipChildren(false);
+            setBackground(ui.roundedBox(13f, 0x26FFFFFF, 0f, 0));
+            idleRim = LiquidGlass.rim(ui, 13f);
+            focusRim = LiquidGlass.focusFrame(ui, 13f, LiquidGlass.ICE);
             bannerImg = new ImageView(ctx);
             bannerImg.setScaleType(ImageView.ScaleType.FIT_XY);
             addView(bannerImg, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
 
             focusBorder = new View(ctx);
-            focusBorder.setBackground(ui.roundedBox(13f, 0x00000000, 2.4f, 0xFFF2C138));
-            focusBorder.setVisibility(GONE);
+            focusBorder.setBackground(idleRim);
             addView(focusBorder, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
         }
 
@@ -1158,8 +1205,11 @@ public final class BentoStageView extends FrameLayout {
         }
 
         void setTileFocused(boolean focused) {
-            focusBorder.setVisibility(focused ? VISIBLE : GONE);
-            animateScale(this, focused ? 1.045f : 1.0f);
+            if (focused) {
+                focusRim.setTint(LiquidGlass.glassTint(DockIconFactory.peekAppAccent(boundPkg, LiquidGlass.ICE)));
+            }
+            focusBorder.setBackground(focused ? focusRim : idleRim);
+            animateScale(this, focused ? 1.05f : 1.0f);
         }
     }
 }

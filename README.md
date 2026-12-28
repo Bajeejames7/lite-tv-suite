@@ -46,14 +46,18 @@ after 90 s idle. It has every Lite Home screen feature: greeting, weather, Now P
 controls, RAM / Swap / Disk and internet speed, Boost RAM, HD wallpapers, every installed app with
 pin / hide / app info (MENU), and Home Options. `PARITY.md` lists them.
 
-Lite Home must stay installed: its accessibility service still runs CH+/CH- brightness, hold-Back
-to keep music playing, the AirPods pop-up and the boot guard, and sends Home to Lite Stage when it
-is the default.
+Lite Stage is the only launcher. Since v2.3 it also runs the background features that used to live in
+Lite Home: CH+/CH- brightness overlay, hold Back to keep music playing, the AirPods pop-up, the
+cold-boot guard and the accessibility watchdog. Lite Home is kept but disabled
+(`pm disable-user --user 0 com.bajee.tvlauncher`); re-enable it with `pm enable com.bajee.tvlauncher`.
+Look: per-app colour wash like the reference video, a wheel dock, and Liquid Glass surfaces
+(`LIQUID_GLASS.md`).
 
 ```
 adb install -r lite-stage-launcher/LiteStage.apk
 adb shell cmd notification allow_listener com.bajee.stagelauncher/com.bajee.stagelauncher.data.StageMediaListener
 adb shell pm grant com.bajee.stagelauncher android.permission.WRITE_SECURE_SETTINGS
+adb shell settings put secure enabled_accessibility_services com.hisilicon.rmservice/.HiRMService:com.bajee.stagelauncher/com.bajee.stagelauncher.svc.BrightnessKeyService
 adb shell cmd package set-home-activity com.bajee.stagelauncher/.StageActivity
 ```
-Switch back: `adb shell cmd package set-home-activity com.bajee.tvlauncher/.LauncherActivity`.
+Switch back to Lite Home: `adb shell pm enable com.bajee.tvlauncher`, put its BrightnessKeyService back in enabled_accessibility_services, then `adb shell cmd package set-home-activity com.bajee.tvlauncher/.LauncherActivity`.
