@@ -58,6 +58,7 @@ public class BrightnessKeyService extends AccessibilityService {
 
     private static final long BOOT_GUARD_WINDOW_MS = 120_000L;
     private static final String STOCK_LAUNCHER_PKG = "com.zeasn.launcher.ru";
+    private static final String STAGE_PKG = "com.bajee.stagelauncher";
     private static final String ACTION_PREVIEW_PODS = "com.bajee.tvlauncher.PREVIEW_PODS";
     private static final Interpolator APPLE_SPRING = new PathInterpolator(0.16f, 1f, 0.3f, 1f);
 
@@ -241,8 +242,10 @@ public class BrightnessKeyService extends AccessibilityService {
         try {
             Intent home = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME);
             ResolveInfo ri = getPackageManager().resolveActivity(home, PackageManager.MATCH_DEFAULT_ONLY);
-            return ri != null && ri.activityInfo != null
-                    && getPackageName().equals(ri.activityInfo.packageName);
+            if (ri == null || ri.activityInfo == null) return false;
+            String hp = ri.activityInfo.packageName;
+            // Lite Stage (com.bajee.stagelauncher) counts as ours: it relies on these services.
+            return getPackageName().equals(hp) || STAGE_PKG.equals(hp);
         } catch (Throwable ignored) {
             return false;
         }
@@ -322,9 +325,19 @@ public class BrightnessKeyService extends AccessibilityService {
 
     private boolean goHomeDirect() {
         try {
+            // Go to whichever of our launchers is the default HOME (Lite Stage or Lite Home).
+            ComponentName target = new ComponentName(this, LauncherActivity.class);
+            try {
+                ResolveInfo ri = getPackageManager().resolveActivity(
+                        new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME),
+                        PackageManager.MATCH_DEFAULT_ONLY);
+                if (ri != null && ri.activityInfo != null && STAGE_PKG.equals(ri.activityInfo.packageName)) {
+                    target = new ComponentName(ri.activityInfo.packageName, ri.activityInfo.name);
+                }
+            } catch (Throwable ignored) { }
             Intent home = new Intent(Intent.ACTION_MAIN)
                     .addCategory(Intent.CATEGORY_HOME)
-                    .setComponent(new ComponentName(this, LauncherActivity.class))
+                    .setComponent(target)
                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED);
             startActivity(home);
             return true;

@@ -36,3 +36,24 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 ```
 
 Prebuilt debug APKs are also included at `lite-home-launcher/LiteLauncher.apk` and `vidbox-tv/VidboxTV.apk`.
+
+## Lite Stage (`lite-stage-launcher/`, `com.bajee.stagelauncher`)
+
+The TV's Home screen since December 2026. A video-style launcher: a centred wheel dock where the
+selected app sits up front, a panel above that changes with each app (live Vidbox / Netflix hero
+backdrops, YouTube and Spotify bento cards, system rings, settings), and an ambient aerial clock
+after 90 s idle. It has every Lite Home screen feature: greeting, weather, Now Playing with
+controls, RAM / Swap / Disk and internet speed, Boost RAM, HD wallpapers, every installed app with
+pin / hide / app info (MENU), and Home Options. `PARITY.md` lists them.
+
+Lite Home must stay installed: its accessibility service still runs CH+/CH- brightness, hold-Back
+to keep music playing, the AirPods pop-up and the boot guard, and sends Home to Lite Stage when it
+is the default.
+
+```
+adb install -r lite-stage-launcher/LiteStage.apk
+adb shell cmd notification allow_listener com.bajee.stagelauncher/com.bajee.stagelauncher.data.StageMediaListener
+adb shell pm grant com.bajee.stagelauncher android.permission.WRITE_SECURE_SETTINGS
+adb shell cmd package set-home-activity com.bajee.stagelauncher/.StageActivity
+```
+Switch back: `adb shell cmd package set-home-activity com.bajee.tvlauncher/.LauncherActivity`.

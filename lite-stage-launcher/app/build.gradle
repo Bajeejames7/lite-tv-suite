@@ -1,0 +1,26 @@
+plugins {
+    id 'com.android.application'
+}
+
+android {
+    namespace 'com.bajee.stagelauncher'
+    compileSdk 36
+
+    defaultConfig {
+        applicationId "com.bajee.stagelauncher"
+        minSdk 21
+        targetSdk 36
+        versionCode 1
+        versionName "1.0.0"
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+        }
+    }
+}
+
+// Zero external dependencies: ultra-lean RAM on 963 MB itel TV + Mali-400 GPU
+dependencies {
+}

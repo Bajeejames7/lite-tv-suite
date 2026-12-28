@@ -1,0 +1,10 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="32dp" android:height="32dp"
+    android:viewportWidth="24" android:viewportHeight="24">
+    <!-- Crisp SF-Symbols-style widescreen TV display -->
+    <path android:fillColor="#FFFFFF" android:fillType="evenOdd"
+        android:pathData="M4.5,4.5H19.5A2.5,2.5 0,0 1,22 7V15A2.5,2.5 0,0 1,19.5 17.5H4.5A2.5,2.5 0,0 1,2 15V7A2.5,2.5 0,0 1,4.5 4.5Z
+                          M4.5,6.7A0.5,0.5 0,0 0,4 7.2V14.8A0.5,0.5 0,0 0,4.5 15.3H19.5A0.5,0.5 0,0 0,20 14.8V7.2A0.5,0.5 0,0 0,19.5 6.7H4.5Z"/>
+    <path android:strokeColor="#FFFFFF" android:strokeWidth="2.1" android:strokeLineCap="round"
+        android:pathData="M8.5,20.2H15.5"/>
+</vector>

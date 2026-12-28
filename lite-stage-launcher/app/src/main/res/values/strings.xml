@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Lite Stage</string>
+    <string name="media_listener_label">Lite Stage Now Playing</string>
+</resources>

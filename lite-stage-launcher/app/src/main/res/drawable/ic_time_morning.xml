@@ -1,0 +1,24 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- Horizon line -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FFD166"
+        android:strokeWidth="1.9"
+        android:strokeLineCap="round"
+        android:pathData="M3,17.5H21" />
+    <!-- Rising half-sun -->
+    <path
+        android:fillColor="#FFD166"
+        android:pathData="M7,17.5a5,5 0 0,1 10,0Z" />
+    <!-- Sunrise rays -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FFD166"
+        android:strokeWidth="1.8"
+        android:strokeLineCap="round"
+        android:pathData="M12,5.5V8.5M6.2,9.2L8.1,11.1M17.8,9.2L15.9,11.1M3.8,14.2H5.8M18.2,14.2H20.2" />
+</vector>

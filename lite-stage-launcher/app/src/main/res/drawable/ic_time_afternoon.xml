@@ -1,0 +1,16 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- Radiant afternoon sun -->
+    <path
+        android:fillColor="#FFE07A"
+        android:pathData="M12,7.2A4.8,4.8 0 1,1 7.2,12A4.8,4.8 0 0,1 12,7.2Z" />
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FFE07A"
+        android:strokeWidth="1.9"
+        android:strokeLineCap="round"
+        android:pathData="M12,2.5V4.8M12,19.2V21.5M2.5,12H4.8M19.2,12H21.5M5.3,5.3L6.9,6.9M17.1,17.1L18.7,18.7M18.7,5.3L17.1,6.9M6.9,17.1L5.3,18.7" />
+</vector>

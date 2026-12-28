@@ -1,0 +1,8 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="32dp" android:height="32dp"
+    android:viewportWidth="24" android:viewportHeight="24">
+    <!-- TV input source: arrow entering a screen -->
+    <path android:strokeColor="#FFFFFF" android:strokeWidth="2"
+        android:strokeLineCap="round" android:strokeLineJoin="round"
+        android:pathData="M9,4.5H18.5C19.9,4.5 21,5.6 21,7V15C21,16.4 19.9,17.5 18.5,17.5H9 M3,11H13.5 M10.2,7.7L13.5,11L10.2,14.3 M10,20.5H17"/>
+</vector>
