@@ -82,7 +82,12 @@ public class StageActivity extends Activity implements StageDataHub.Listener {
     private static final long WASH_DEBOUNCE_MS = 150L;
     private static final long WASH_FADE_MS = 360L;
     private static final long STAGE_BIND_DEBOUNCE_MS = 75L;
-    private static final long KEY_REPEAT_THROTTLE_MS = 68L;
+    private static final long KEY_REPEAT_THROTTLE_MS = 130L;
+    private static final long KEY_HOLD_BEFORE_REPEAT_MS = 380L;
+    private static final long KEY_BOUNCE_MS = 120L;
+    private static final boolean KEY_DEBUG = false;
+    private int lastDirUpKey = -1;
+    private long lastDirUpAt = 0L;
 
     private static final String PREFS_UI = "lite_stage_ui";
     private static final String KEY_USER_NAME = "user_name";
@@ -297,7 +302,7 @@ public class StageActivity extends Activity implements StageDataHub.Listener {
 
     @Override
     protected void onResume() {
-        com.bajee.stagelauncher.svc.BrightnessKeyService.setLauncherResumed(true);
+        com.bajee.stagelauncher.svc.BrightnessKeyService.setLauncherResumed(this, true);
         try { com.bajee.stagelauncher.svc.A11yWatchdog.check(this); } catch (Throwable ignored) { }
         super.onResume();
         isResumed = true;
@@ -321,7 +326,7 @@ public class StageActivity extends Activity implements StageDataHub.Listener {
 
     @Override
     protected void onPause() {
-        com.bajee.stagelauncher.svc.BrightnessKeyService.setLauncherResumed(false);
+        com.bajee.stagelauncher.svc.BrightnessKeyService.setLauncherResumed(this, false);
         isResumed = false;
         handler.removeCallbacks(minuteClockTicker);
         handler.removeCallbacks(idleAmbientRunnable);
@@ -1121,7 +1126,7 @@ public class StageActivity extends Activity implements StageDataHub.Listener {
         String usbLabel = !TextUtils.isEmpty(snap.usbLabel) ? snap.usbLabel : "USB Drive";
         header.setUsb(usb, usbLabel);
         if (usbKnown && usb != usbWasPresent) {
-            toast(usb ? (usbLabel + " connected \u00B7 Press Up to browse") : "USB drive removed");
+            toast(usb ? (usbLabel + " connected \u00B7 open it from the USB icon, top right") : "USB drive removed");
         }
         usbKnown = true;
         usbWasPresent = usb;
@@ -1345,6 +1350,8 @@ public class StageActivity extends Activity implements StageDataHub.Listener {
     }
 
     private boolean handleKey(KeyEvent event, int keyCode, int action) {
+        if (KEY_DEBUG) android.util.Log.d("StageKey", "a=" + action + " k=" + keyCode + " rep=" + event.getRepeatCount()
+                + " held=" + (event.getEventTime() - event.getDownTime()) + " dev=" + event.getDeviceId() + " flags=" + event.getFlags());
         if (action == KeyEvent.ACTION_UP && swallowUpKey == keyCode) {
             swallowUpKey = -1;
             if (isOkKey(keyCode) && allAppsDrawer != null && allAppsDrawer.isOpen()) {
@@ -1362,6 +1369,27 @@ public class StageActivity extends Activity implements StageDataHub.Listener {
                 swallowUpKey = keyCode;
             }
             return true;
+        }
+
+        // Key repeat: IR remotes send a repeat ~100 ms into an ordinary press, which made one press
+        // move two items. Ignore repeats until the key is really held, then step at a steady pace.
+        if (action == KeyEvent.ACTION_DOWN && event.getRepeatCount() > 0 && isDirectionalKey(keyCode)) {
+            long now = SystemClock.uptimeMillis();
+            if (event.getEventTime() - event.getDownTime() < KEY_HOLD_BEFORE_REPEAT_MS
+                    || now - lastRepeatStepAt < KEY_REPEAT_THROTTLE_MS) {
+                return true;
+            }
+            lastRepeatStepAt = now;
+        } else if (action == KeyEvent.ACTION_DOWN && isDirectionalKey(keyCode)) {
+            // Some IR receivers report a repeat as UP + a new DOWN: a second press of the same
+            // arrow within 120 ms of letting go is not a human double tap, so drop it.
+            if (keyCode == lastDirUpKey && event.getEventTime() - lastDirUpAt < KEY_BOUNCE_MS) {
+                return true;
+            }
+            lastRepeatStepAt = SystemClock.uptimeMillis();
+        } else if (action == KeyEvent.ACTION_UP && isDirectionalKey(keyCode)) {
+            lastDirUpKey = keyCode;
+            lastDirUpAt = event.getEventTime();
         }
 
         // 2. Option sheet
@@ -1426,15 +1454,6 @@ public class StageActivity extends Activity implements StageDataHub.Listener {
                 returnFocusToDock();
             }
             return true;
-        }
-
-        // Throttle key-repeat so holding Left/Right glides on Mali-400
-        if (event.getRepeatCount() > 0 && isDirectionalKey(keyCode)) {
-            long now = SystemClock.uptimeMillis();
-            if (now - lastRepeatStepAt < KEY_REPEAT_THROTTLE_MS) {
-                return true;
-            }
-            lastRepeatStepAt = now;
         }
 
         // 7. Header row
@@ -1637,7 +1656,40 @@ public class StageActivity extends Activity implements StageDataHub.Listener {
         ambientOverlay.setCustomBackdrop(ambWall && wallpaperBmp != null && !wallpaperBmp.isRecycled() ? wallpaperBmp : null);
         ambientOverlay.updateClockAndSnapshot(hhMm, snap);
         ambientOverlay.show(immediate);
+        // Resting screen: a new HD photo every SLIDE_INTERVAL_MS while nobody touches the remote
+        handler.removeCallbacks(ambientSlideTicker);
+        if (uiPrefs.getBoolean(KEY_AMBIENT_SLIDES, true)) {
+            handler.postDelayed(ambientSlideTicker, immediate ? 8_000L : SLIDE_FIRST_MS);
+        }
     }
+
+    private static final long SLIDE_FIRST_MS = 25_000L;
+    private static final long SLIDE_INTERVAL_MS = 60_000L;
+    private static final String KEY_AMBIENT_SLIDES = "ambient_slideshow";
+    private boolean slideLoading = false;
+
+    private final Runnable ambientSlideTicker = new Runnable() {
+        @Override
+        public void run() {
+            if (ambientOverlay == null || !ambientOverlay.isAmbientVisible() || wallpaperStore == null) return;
+            if (!slideLoading) {
+                slideLoading = true;
+                wallpaperStore.nextSlideAsync(new WallpaperStore.SlideCallback() {
+                    @Override
+                    public void onSlide(Bitmap bmp) {
+                        slideLoading = false;
+                        if (bmp == null) return;
+                        if (ambientOverlay != null && ambientOverlay.isAmbientVisible()) {
+                            ambientOverlay.showSlide(bmp);
+                        } else if (!bmp.isRecycled()) {
+                            bmp.recycle();
+                        }
+                    }
+                });
+            }
+            handler.postDelayed(this, SLIDE_INTERVAL_MS);
+        }
+    };
 
     private void performBoostRam() {
         if (dataHub == null) return;
@@ -1837,6 +1889,17 @@ public class StageActivity extends Activity implements StageDataHub.Listener {
                 }
                 ambientOverlay.setCustomBackdrop(next ? wallpaperBmp : null);
                 toast("Ambient clock: " + (next ? "HD wallpaper" : "Golden-hour aerial"));
+            }
+        }));
+        final boolean slides = uiPrefs.getBoolean(KEY_AMBIENT_SLIDES, true);
+        items.add(new QuickMenuOverlayView.Item("Resting screen slideshow",
+                slides ? "New HD photo every minute" : "Off", new Runnable() {
+            @Override
+            public void run() {
+                boolean next = !uiPrefs.getBoolean(KEY_AMBIENT_SLIDES, true);
+                uiPrefs.edit().putBoolean(KEY_AMBIENT_SLIDES, next).apply();
+                if (!next) handler.removeCallbacks(ambientSlideTicker);
+                toast("Resting screen slideshow: " + (next ? "on" : "off"));
             }
         }));
         items.add(new QuickMenuOverlayView.Item("Refresh apps and live feeds", null, new Runnable() {

@@ -31,6 +31,7 @@
         <!-- Global CH+ / CH- brightness, hold-Back Home, boot guard, AirPods pop-up (ported from Lite Home) -->
         <service
             android:name=".svc.BrightnessKeyService"
+            android:process=":keys"
             android:label="@string/brightness_service_label"
             android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE"
             android:exported="true">

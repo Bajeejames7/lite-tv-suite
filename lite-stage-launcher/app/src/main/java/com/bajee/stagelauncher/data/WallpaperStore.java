@@ -33,6 +33,11 @@ import java.util.concurrent.ThreadFactory;
  */
 public final class WallpaperStore {
 
+    /** Main thread. A slideshow photo the caller now owns, or null when none could be had. */
+    public interface SlideCallback {
+        void onSlide(Bitmap bmp);
+    }
+
     public interface Listener {
         /** Main thread. A fresh bitmap the caller now owns (recycle the old one yourself). */
         void onWallpaperDecoded(Bitmap bmp);
@@ -45,10 +50,11 @@ public final class WallpaperStore {
     private static final String KEY_INDEX = "wp_index";
     private static final String KEY_AUTO_MIN = "wp_auto_min";
     private static final String KEY_LAST_SWAP = "wp_last_swap";
+    private static final String KEY_SLIDE = "wp_slide_idx";
     private static final String FILE_LIST = "bing.json";
     private static final String FILE_ACTIVE = "active_wallpaper.jpg";
     private static final long LIST_TTL_MS = 12L * 60L * 60L * 1000L;
-    private static final int TARGET_W = 960;
+    private static final int TARGET_W = 1920; // native TV width: home wallpaper stays sharp
 
     public static final int[] AUTO_VALUES = {15, 30, 60, 1440, 0};
     public static final String[] AUTO_LABELS = {"Every 15 minutes", "Every 30 minutes", "Every 1 hour", "Daily", "Off (manual only)"};
@@ -157,6 +163,119 @@ public final class WallpaperStore {
                 message("Built-in wallpaper restored");
             }
         });
+    }
+
+    /**
+     * Next photo for the resting-screen slideshow. Photos come from the same Bing HD list,
+     * are cached on disk (max 8, ~300 KB each) so each one downloads only once, and decode
+     * to RGB_565 at 960 px wide (~1 MB). Works offline from the cache.
+     */
+    public void nextSlideAsync(final SlideCallback cb) {
+        post(new Runnable() {
+            @Override
+            public void run() {
+                Bitmap out = null;
+                try {
+                    File dir = new File(appCtx.getFilesDir(), "slides");
+                    if (!dir.isDirectory()) dir.mkdirs();
+                    JSONArray arr = readList();
+                    if (arr == null || arr.length() == 0 || listIsStale()) {
+                        if (fetchBingList()) arr = readList();
+                    }
+                    int n = arr != null ? arr.length() : 0;
+                    int start = prefs.getInt(KEY_SLIDE, -1);
+                    for (int k = 1; k <= Math.max(n, 1) && out == null; k++) {
+                        File f;
+                        int idx = n > 0 ? (start + k) % n : -1;
+                        if (idx >= 0) {
+                            String url = arr.getJSONObject(idx).getString("url");
+                            f = new File(dir, "s" + Integer.toHexString(url.hashCode()) + ".jpg");
+                            if (!f.exists() || f.length() < 8192) {
+                                if (!downloadTo(url, f)) continue;
+                                trimSlides(dir, f);
+                            }
+                            prefs.edit().putInt(KEY_SLIDE, idx).apply();
+                        } else {
+                            // No list (offline, first run): cycle what is already cached
+                            File[] all = dir.listFiles();
+                            if (all == null || all.length == 0) break;
+                            java.util.Arrays.sort(all);
+                            int i = (start + 1) % all.length;
+                            prefs.edit().putInt(KEY_SLIDE, i).apply();
+                            f = all[i];
+                        }
+                        out = decodeFile(f);
+                    }
+                } catch (Throwable ignored) { }
+                final Bitmap b = out;
+                main.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        try {
+                            cb.onSlide(b);
+                        } catch (Throwable t) {
+                            if (b != null && !b.isRecycled()) b.recycle();
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    /** Slideshow photos: native 1920x1080 in full 32-bit colour (no banding in skies). ~8 MB. */
+    private Bitmap decodeFile(File f) {
+        try {
+            BitmapFactory.Options b = new BitmapFactory.Options();
+            b.inJustDecodeBounds = true;
+            BitmapFactory.decodeFile(f.getAbsolutePath(), b);
+            BitmapFactory.Options o = new BitmapFactory.Options();
+            o.inPreferredConfig = Bitmap.Config.ARGB_8888;
+            o.inSampleSize = b.outWidth > 2400 ? 2 : 1;
+            return BitmapFactory.decodeFile(f.getAbsolutePath(), o);
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    private void trimSlides(File dir, File keep) {
+        File[] all = dir.listFiles();
+        if (all == null || all.length <= 8) return;
+        java.util.Arrays.sort(all, new java.util.Comparator<File>() {
+            @Override
+            public int compare(File a, File b) {
+                return Long.compare(a.lastModified(), b.lastModified());
+            }
+        });
+        for (int i = 0; i < all.length - 8; i++) {
+            if (!all[i].equals(keep)) all[i].delete();
+        }
+    }
+
+    private boolean downloadTo(String u, File dst) {
+        HttpURLConnection c = null;
+        File tmp = new File(dst.getPath() + ".tmp");
+        try {
+            c = (HttpURLConnection) new URL(u).openConnection();
+            c.setConnectTimeout(6000);
+            c.setReadTimeout(12000);
+            if (c.getResponseCode() != 200) return false;
+            try (InputStream in = c.getInputStream(); FileOutputStream out = new FileOutputStream(tmp)) {
+                byte[] buf = new byte[16384];
+                int r;
+                while ((r = in.read(buf)) != -1) out.write(buf, 0, r);
+            }
+            if (tmp.length() < 8192) {
+                tmp.delete();
+                return false;
+            }
+            dst.delete();
+            return tmp.renameTo(dst);
+        } catch (Throwable t) {
+            try { tmp.delete(); } catch (Throwable ignored) { }
+            return false;
+        } finally {
+            if (c != null) c.disconnect();
+        }
     }
 
     /** Call from a periodic UI tick: rotates when the auto-change interval has passed. */

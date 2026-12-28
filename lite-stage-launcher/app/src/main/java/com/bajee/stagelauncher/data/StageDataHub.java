@@ -2843,14 +2843,14 @@ public final class StageDataHub {
 
     private int readBrightnessPercent() {
         try {
-            SharedPreferences bp = appCtx.getSharedPreferences(PREFS_BRIGHTNESS, Context.MODE_PRIVATE);
+            SharedPreferences bp = appCtx.getSharedPreferences(PREFS_BRIGHTNESS, Context.MODE_MULTI_PROCESS);
             if (bp.contains(KEY_BRIGHTNESS_PCT)) {
                 return Math.max(15, Math.min(100, bp.getInt(KEY_BRIGHTNESS_PCT, 100)));
             }
         } catch (Throwable ignored) { }
         try {
             Context classicCtx = appCtx.createPackageContext(CLASSIC_HOME_PKG, 0);
-            SharedPreferences classicBp = classicCtx.getSharedPreferences(PREFS_BRIGHTNESS, Context.MODE_PRIVATE);
+            SharedPreferences classicBp = classicCtx.getSharedPreferences(PREFS_BRIGHTNESS, Context.MODE_MULTI_PROCESS);
             if (classicBp.contains(KEY_BRIGHTNESS_PCT)) {
                 return Math.max(15, Math.min(100, classicBp.getInt(KEY_BRIGHTNESS_PCT, 100)));
             }

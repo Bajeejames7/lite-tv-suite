@@ -32,6 +32,12 @@ public final class AmbientClockOverlayView extends FrameLayout {
     private final TextView weatherView;
     private final TextView musicLineView;
 
+    private final ImageView slideView;
+    private Bitmap slideBitmap;   // owned
+    private Bitmap prevSlide;     // owned, recycled once the crossfade ends
+    private int slideCount = 0;
+    private android.animation.ObjectAnimator slideDrift;
+    public static final long SLIDE_DRIFT_MS = 75_000L;
     private Bitmap aerialBitmap;
     private Bitmap customBackdrop; // not owned (the HD wallpaper); never recycled here
     private boolean active = false;
@@ -48,6 +54,12 @@ public final class AmbientClockOverlayView extends FrameLayout {
         aerialBackdrop = new ImageView(ctx);
         aerialBackdrop.setScaleType(ImageView.ScaleType.CENTER_CROP);
         addView(aerialBackdrop, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
+
+        // Slideshow layer: each new photo crossfades in over the last one with a slow drift
+        slideView = new ImageView(ctx);
+        slideView.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        slideView.setAlpha(0f);
+        addView(slideView, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
 
         ImageView scrimView = new ImageView(ctx);
         scrimView.setScaleType(ImageView.ScaleType.FIT_XY);
@@ -66,9 +78,18 @@ public final class AmbientClockOverlayView extends FrameLayout {
         bigClockView.setTypeface(Typeface.create("sans-serif-black", Typeface.BOLD));
         bigClockView.setLetterSpacing(-0.03f);
         bigClockView.setIncludeFontPadding(false);
+        // "21:" bug: the time is one word ("21:43") and Android was wrapping it after the
+        // colon when the old width was too small. One line, never wrapped, re-measured on change.
+        bigClockView.setSingleLine(true);
+        bigClockView.setMaxLines(1);
+        bigClockView.setEllipsize(null);
+        bigClockView.setPadding(0, 0, ui.s(10f), 0); // negative letter spacing: keep the last digit inside
         ui.textSize(bigClockView, 82f);
         bigClockView.setShadowLayer(ui.vPx(16f), 0f, ui.vPx(4f), 0xBB000000);
-        bottomLeft.addView(bigClockView);
+        // Explicit WRAP_CONTENT: the default params in a vertical row are MATCH_PARENT, which
+        // squeezed the clock to the width of the weather line and cut "21:53" to "21:5".
+        bottomLeft.addView(bigClockView, new LinearLayout.LayoutParams(
+                LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT));
 
         cityView = new TextView(ctx);
         cityView.setText("Kutus");
@@ -106,8 +127,9 @@ public final class AmbientClockOverlayView extends FrameLayout {
     }
 
     public void updateClockAndSnapshot(String hhMm, StageModels.SystemSnapshot snap) {
-        if (!TextUtils.isEmpty(hhMm)) {
+        if (!TextUtils.isEmpty(hhMm) && !TextUtils.equals(bigClockView.getText(), hhMm)) {
             bigClockView.setText(hhMm);
+            bigClockView.requestLayout();
         }
         if (snap != null) {
             cityView.setText(!TextUtils.isEmpty(snap.cityLabel) ? snap.cityLabel : "Kutus");
@@ -142,6 +164,82 @@ public final class AmbientClockOverlayView extends FrameLayout {
         }
     }
 
+    /**
+     * Crossfade a new slideshow photo in. Takes ownership of {@code bmp}. The photo under it
+     * becomes the backdrop, so only two photos are ever in memory.
+     */
+    public void showSlide(Bitmap bmp) {
+        if (bmp == null || bmp.isRecycled()) return;
+        if (!active) {
+            bmp.recycle();
+            return;
+        }
+        slideView.animate().cancel();
+        if (slideDrift != null) slideDrift.cancel();
+        Bitmap goneSlide = prevSlide;
+        Bitmap goneAerial = null;
+        if (slideBitmap != null && !slideBitmap.isRecycled()) {
+            // the current photo moves underneath while the new one fades in on top
+            aerialBackdrop.animate().cancel();
+            aerialBackdrop.setAlpha(1f);
+            aerialBackdrop.setScaleX(slideView.getScaleX());
+            aerialBackdrop.setScaleY(slideView.getScaleY());
+            aerialBackdrop.setImageBitmap(slideBitmap);
+            prevSlide = slideBitmap;
+            goneAerial = aerialBitmap; // no longer on screen
+            aerialBitmap = null;
+        } else {
+            prevSlide = null;
+        }
+        // only now, once nothing draws them, free what dropped out
+        if (goneSlide != null && goneSlide != prevSlide && !goneSlide.isRecycled()) goneSlide.recycle();
+        if (goneAerial != null && !goneAerial.isRecycled()) goneAerial.recycle();
+
+        slideBitmap = bmp;
+        slideView.setImageBitmap(bmp);
+        slideView.setAlpha(0f);
+        boolean zoomIn = (slideCount++ & 1) == 0;
+        float from = zoomIn ? 1.0f : 1.06f;
+        float to = zoomIn ? 1.06f : 1.0f;
+        slideView.setScaleX(from);
+        slideView.setScaleY(from);
+        slideView.animate().alpha(1f).setDuration(1400L).setInterpolator(UiScale.SOFT_EASE)
+                .withEndAction(new Runnable() {
+                    @Override
+                    public void run() {
+                        // the new photo now covers everything: free the one under it (keeps only
+                        // one full-quality photo in memory between fades)
+                        if (prevSlide != null && slideView.getAlpha() >= 0.999f) {
+                            aerialBackdrop.setImageDrawable(null);
+                            if (!prevSlide.isRecycled()) prevSlide.recycle();
+                            prevSlide = null;
+                        }
+                    }
+                }).start();
+        // slow drift: one long property animation per photo, nothing drawn by us per frame
+        slideDrift = android.animation.ObjectAnimator.ofPropertyValuesHolder(slideView,
+                android.animation.PropertyValuesHolder.ofFloat(SCALE_X, from, to),
+                android.animation.PropertyValuesHolder.ofFloat(SCALE_Y, from, to));
+        slideDrift.setDuration(SLIDE_DRIFT_MS);
+        slideDrift.setInterpolator(new android.view.animation.LinearInterpolator());
+        slideDrift.start();
+    }
+
+    private void releaseSlides() {
+        slideView.animate().cancel();
+        if (slideDrift != null) slideDrift.cancel();
+        slideDrift = null;
+        slideView.setImageDrawable(null);
+        slideView.setAlpha(0f);
+        if (prevSlide != null || slideBitmap != null) aerialBackdrop.setImageDrawable(null);
+        if (slideBitmap != null && !slideBitmap.isRecycled()) slideBitmap.recycle();
+        if (prevSlide != null && !prevSlide.isRecycled()) prevSlide.recycle();
+        slideBitmap = null;
+        prevSlide = null;
+        aerialBackdrop.setScaleX(1f);
+        aerialBackdrop.setScaleY(1f);
+    }
+
     public void dismiss() {
         if (!active) return;
         active = false;
@@ -155,6 +253,7 @@ public final class AmbientClockOverlayView extends FrameLayout {
                     public void run() {
                         if (!active) {
                             setVisibility(GONE);
+                            releaseSlides(); // free the photos while the TV is in use
                         }
                     }
                 })
@@ -178,6 +277,7 @@ public final class AmbientClockOverlayView extends FrameLayout {
 
     public void releaseBitmap() {
         decodeGen++; // any decode still in flight is dropped
+        releaseSlides();
         aerialBackdrop.setImageDrawable(null);
         if (aerialBitmap != null && !aerialBitmap.isRecycled()) {
             aerialBitmap.recycle();
@@ -227,7 +327,7 @@ public final class AmbientClockOverlayView extends FrameLayout {
                         public void run() {
                             decoding = false;
                             if (out == null) return;
-                            if (gen != decodeGen || (customBackdrop != null && !customBackdrop.isRecycled())) {
+                            if (gen != decodeGen || slideBitmap != null || (customBackdrop != null && !customBackdrop.isRecycled())) {
                                 out.recycle();
                                 return;
                             }

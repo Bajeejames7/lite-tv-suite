@@ -71,6 +71,19 @@ public final class A11yWatchdog {
         }
     }
 
+    private static int findProcess(Context ctx, String name) {
+        try {
+            android.app.ActivityManager am = (android.app.ActivityManager) ctx.getSystemService(Context.ACTIVITY_SERVICE);
+            List<android.app.ActivityManager.RunningAppProcessInfo> ps = am != null ? am.getRunningAppProcesses() : null;
+            if (ps != null) {
+                for (android.app.ActivityManager.RunningAppProcessInfo pi : ps) {
+                    if (pi != null && name.equals(pi.processName)) return pi.pid;
+                }
+            }
+        } catch (Throwable ignored) { }
+        return -1;
+    }
+
     /** Call on the main thread, every few seconds. Cheap when everything is fine. */
     public static void check(Context ctx) {
         final Context app = ctx.getApplicationContext();
@@ -97,7 +110,13 @@ public final class A11yWatchdog {
             long wall = System.currentTimeMillis();
             if (wall - p.getLong(KEY_LAST_RESTART, 0L) > RESTART_MIN_GAP_MS) {
                 p.edit().putLong(KEY_LAST_RESTART, wall).commit();
-                Log.w(TAG, "BrightnessKeyService still unbound after rebind, restarting process");
+                Log.w(TAG, "BrightnessKeyService still unbound after rebind, restarting its :keys process");
+                int keysPid = findProcess(app, app.getPackageName() + ":keys");
+                if (keysPid > 0) {
+                    Process.killProcess(keysPid);
+                    lastRebindAt = 0L; // rebind again once it is gone
+                    return;
+                }
                 Process.killProcess(Process.myPid());
                 return;
             }

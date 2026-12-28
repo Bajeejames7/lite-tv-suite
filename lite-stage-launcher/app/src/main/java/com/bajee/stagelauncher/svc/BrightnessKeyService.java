@@ -143,10 +143,34 @@ public class BrightnessKeyService extends AccessibilityService {
         return instance != null;
     }
 
-    /** Called by StageActivity: true in onResume, false in onPause. */
+    /**
+     * Called by StageActivity: true in onResume, false in onPause. The service runs in its own
+     * ":keys" process (so a busy launcher can never delay key events and fake key repeats), so
+     * the state also travels over a private broadcast.
+     */
     public static void setLauncherResumed(boolean resumed) {
         launcherResumed = resumed;
     }
+
+    public static final String ACTION_LAUNCHER_STATE = "com.bajee.stagelauncher.LAUNCHER_STATE";
+
+    public static void setLauncherResumed(Context ctx, boolean resumed) {
+        launcherResumed = resumed;
+        if (ctx == null) return;
+        try {
+            Intent i = new Intent(ACTION_LAUNCHER_STATE);
+            i.setPackage(ctx.getPackageName());
+            i.putExtra("resumed", resumed);
+            ctx.sendBroadcast(i);
+        } catch (Throwable ignored) { }
+    }
+
+    private final android.content.BroadcastReceiver launcherStateReceiver = new android.content.BroadcastReceiver() {
+        @Override
+        public void onReceive(Context c, Intent intent) {
+            launcherResumed = intent.getBooleanExtra("resumed", false);
+        }
+    };
 
     public static boolean isLauncherResumed() {
         return launcherResumed;
@@ -179,6 +203,14 @@ public class BrightnessKeyService extends AccessibilityService {
     protected void onServiceConnected() {
         super.onServiceConnected();
         instance = this;
+        try {
+            android.content.IntentFilter lf = new android.content.IntentFilter(ACTION_LAUNCHER_STATE);
+            if (Build.VERSION.SDK_INT >= 33) {
+                registerReceiver(launcherStateReceiver, lf, Context.RECEIVER_NOT_EXPORTED);
+            } else {
+                registerReceiver(launcherStateReceiver, lf);
+            }
+        } catch (Throwable ignored) { }
         wm = (WindowManager) getSystemService(WINDOW_SERVICE);
         prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
         density = getResources().getDisplayMetrics().density;
@@ -591,6 +623,7 @@ public class BrightnessKeyService extends AccessibilityService {
     @Override
     public void onDestroy() {
         if (instance == this) instance = null;
+        try { unregisterReceiver(launcherStateReceiver); } catch (Throwable ignored) { }
         if (airPodsMonitor != null) {
             airPodsMonitor.stop();
             airPodsMonitor = null;
