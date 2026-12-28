@@ -434,7 +434,7 @@ public final class HeaderOverlayView extends FrameLayout {
         String src;
         String ttl;
         if (idle) {
-            src = !nowAppLabel.isEmpty() ? "NOT PLAYING \u00B7 LAST USED" : "NOT PLAYING";
+            src = !nowAppLabel.isEmpty() ? "LAST PLAYED" : "NOT PLAYING";
             ttl = !nowAppLabel.isEmpty() ? nowAppLabel : "Nothing playing";
         } else {
             src = (playing ? "NOW PLAYING" : "PAUSED")
@@ -443,6 +443,9 @@ public final class HeaderOverlayView extends FrameLayout {
         }
         if (!TextUtils.equals(nowSrc.getText(), src)) nowSrc.setText(src);
         if (!TextUtils.equals(nowTitle.getText(), ttl)) nowTitle.setText(ttl);
+        // Letter-spaced labels can be measured short when the text changes: re-measure the island.
+        nowSrc.requestLayout();
+        nowGroup.requestLayout();
         int playRes = playing && !idle ? R.drawable.ic_pause : R.drawable.ic_play;
         if (!Integer.valueOf(playRes).equals(playIcon.getTag())) {
             playIcon.setTag(playRes);
