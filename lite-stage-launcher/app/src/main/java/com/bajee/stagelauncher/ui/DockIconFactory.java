@@ -274,9 +274,9 @@ public final class DockIconFactory {
             drawClassicHomeIcon(c, p);
         } else if (token.contains("netflix")) {
             drawNetflixIcon(c, p);
-        } else if ((token.contains("tizentube") || token.contains("smarttube")) && hasRealIcon(ctx, pkg)) {
+        } else if (token.contains("smarttube") && hasRealIcon(ctx, pkg)) {
             drawGenericInstalledAppIcon(ctx, c, p, pkg, label);
-        } else if ((token.contains("smarttube") || token.contains("youtube")) && !ytFamilyOther) {
+        } else if ((token.contains("tizentube") || token.contains("smarttube") || token.contains("youtube")) && !ytFamilyOther) {
             drawYouTubeIcon(c, p);
         } else if (token.contains("spotify")) {
             drawSpotifyIcon(c, p);
@@ -946,8 +946,8 @@ public final class DockIconFactory {
         Canvas c = new Canvas(bmp);
         Paint p = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
 
-        // 1. Genuine Leanback TV wide banner first, loaded at XXXHIGH and drawn straight at target size
-        Drawable nativeBanner = loadHiResBanner(ctx, pkg);
+        // 1. Genuine Leanback TV wide banner first (except TizenTube, which uses the YouTube icon)
+        Drawable nativeBanner = "io.gh.reisxd.tizentube.cobalt".equals(pkg) ? null : loadHiResBanner(ctx, pkg);
         if (nativeBanner != null && nativeBanner.getIntrinsicWidth() > 0 && nativeBanner.getIntrinsicHeight() > 0
                 && nativeBanner.getIntrinsicWidth() >= nativeBanner.getIntrinsicHeight() * 1.25f) {
             c.drawColor(0xFF0D1017);
@@ -982,7 +982,7 @@ public final class DockIconFactory {
             bgTop = 0xFF32185A; bgBot = 0xFF170B2C; fgText = 0xFFF2C138;
         } else if (token.contains("spotify")) {
             bgTop = 0xFF163824; bgBot = 0xFF0C1A12; fgText = 0xFF1ED760;
-        } else if (token.contains("smarttube") || token.contains("youtube")) {
+        } else if (token.contains("tizentube") || token.contains("smarttube") || token.contains("youtube")) {
             bgTop = 0xFF361219; bgBot = 0xFF190A0E;
         } else if ("com.bajee.tvlauncher".equals(pkg) || token.contains("lite home")) {
             bgTop = 0xFF1E2B48; bgBot = 0xFF101728; fgText = 0xFFF2C138;

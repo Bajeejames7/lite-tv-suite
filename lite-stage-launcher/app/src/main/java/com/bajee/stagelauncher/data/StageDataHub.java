@@ -1289,11 +1289,14 @@ public final class StageDataHub {
     private List<DockItem> buildFullDock(PackageManager pm, List<InstalledApp> apps, Set<String> allPkgs) {
         final List<String> pinned = getPinnedPackages();
         Set<String> hidden = getHiddenPackages();
+        boolean hasTizenTube = allPkgs != null && allPkgs.contains("io.gh.reisxd.tizentube.cobalt");
 
         List<InstalledApp> candidates = new ArrayList<InstalledApp>();
         for (InstalledApp a : apps) {
             if (a == null || a.packageName == null) continue;
             if (hidden.contains(a.packageName) || DOCK_EXCLUDED_PKGS.contains(a.packageName)) continue;
+            // TizenTube is branded as "YouTube" in the dock; keep stock YouTube in All Apps only so there are not two "YouTube" icons
+            if (hasTizenTube && "com.google.android.youtube.tv".equals(a.packageName) && !pinned.contains(a.packageName)) continue;
             candidates.add(a);
         }
         Collections.sort(candidates, new Comparator<InstalledApp>() {
@@ -1366,8 +1369,8 @@ public final class StageDataHub {
                 return new DockItem("netflix", "Netflix", pkg, StageMode.CINEMA_HERO,
                         0xFF6E1118, 0xFF280910, "Open Netflix", "Top 10 Today");
             case "io.gh.reisxd.tizentube.cobalt":
-                return new DockItem("tizentube", "TizenTube", pkg, StageMode.MEDIA_BENTO,
-                        0xFF5A1638, 0xFF8C1D2E, "Open TizenTube", "Ad-Free YouTube");
+                return new DockItem("tizentube", "YouTube", pkg, StageMode.MEDIA_BENTO,
+                        0xFF6B1620, 0xFF3A1228, "Open YouTube", "Live Channels");
             case "org.smarttube.stable":
                 return new DockItem("smarttube", "SmartTube", pkg, StageMode.MEDIA_BENTO,
                         0xFF4A481E, 0xFF6B1B29, "Open SmartTube", "Live Channels");
@@ -1522,6 +1525,10 @@ public final class StageDataHub {
 
     private static String resolveAppLabel(PackageManager pm, ResolveInfo ri, String pkg) {
         if (CLASSIC_HOME_PKG.equals(pkg)) return "Classic Lite Home";
+        if ("io.gh.reisxd.tizentube.cobalt".equals(pkg)) return "YouTube";
+        if ("com.google.android.youtube.tv".equals(pkg) && checkPkgInstalledDirect(pm, "io.gh.reisxd.tizentube.cobalt")) {
+            return "YouTube (Original)";
+        }
         if ("org.smarttube.stable".equals(pkg)) return "SmartTube";
         try {
             CharSequence cs = ri.loadLabel(pm);
@@ -2686,6 +2693,7 @@ public final class StageDataHub {
 
     private String resolveLabelQuick(String pkg) {
         if (pkg == null || pkg.isEmpty()) return "";
+        if ("io.gh.reisxd.tizentube.cobalt".equals(pkg)) return "YouTube";
         if ("org.smarttube.stable".equals(pkg)) return "SmartTube";
         try {
             PackageManager pm = appCtx.getPackageManager();

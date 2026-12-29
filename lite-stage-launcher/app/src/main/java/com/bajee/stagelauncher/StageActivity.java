@@ -1202,6 +1202,7 @@ public class StageActivity extends Activity implements StageDataHub.Listener {
             CharSequence cs = pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0));
             if (cs != null && cs.length() > 0) label = cs.toString();
         } catch (Throwable ignored) { }
+        if ("io.gh.reisxd.tizentube.cobalt".equals(pkg)) label = "YouTube";
         if ("org.smarttube.stable".equals(pkg)) label = "SmartTube";
         labelCache.put(pkg, label);
         return label;
@@ -1211,9 +1212,17 @@ public class StageActivity extends Activity implements StageDataHub.Listener {
         if (pkg == null) return null;
         if (iconCache.containsKey(pkg)) return iconCache.get(pkg);
         Drawable d = null;
-        try {
-            d = getPackageManager().getApplicationIcon(pkg);
-        } catch (Throwable ignored) { }
+        if ("io.gh.reisxd.tizentube.cobalt".equals(pkg)) {
+            try {
+                Bitmap sq = DockIconFactory.getAppSquircle(this, pkg, "YouTube");
+                if (sq != null) d = new android.graphics.drawable.BitmapDrawable(getResources(), sq);
+            } catch (Throwable ignored) { }
+        }
+        if (d == null) {
+            try {
+                d = getPackageManager().getApplicationIcon(pkg);
+            } catch (Throwable ignored) { }
+        }
         if (iconCache.size() > 12) iconCache.clear();
         iconCache.put(pkg, d);
         return d;
