@@ -75,8 +75,10 @@ public final class AmbientWashGenerator {
         String i = id != null ? id : "";
         String p = pkg != null ? pkg : "";
         if ("netflix".equals(i) || p.startsWith("com.netflix.")) return pal(0xD0202A, 0x7A1530, 0xE0602A);
-        if ("youtube".equals(i) || "org.smarttube.stable".equals(p) || p.startsWith("com.google.android.youtube"))
+        if ("smarttube".equals(i) || "org.smarttube.stable".equals(p))
             return pal(0xC2452D, 0x7B3FD0, 0xC42A78);
+        if ("youtube".equals(i) || p.startsWith("com.google.android.youtube"))
+            return pal(0xD42432, 0x8A1A3A, 0xE04828);
         if ("spotify".equals(i) || p.startsWith("com.spotify.")) return pal(0x4F46A8, 0x9B3FD6, 0xD0408F);
         if ("prime".equals(i) || p.startsWith("com.amazon.amazonvideo")) return pal(0x1A8FE0, 0x0F4FA8, 0x13B5C8);
         if ("disney".equals(i) || p.startsWith("com.disney.")) return pal(0x0E8A8F, 0x1B3F9E, 0x0B7E8B);

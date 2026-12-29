@@ -520,7 +520,12 @@ public final class StageDataHub {
     public StageModels.BentoFeed getBentoFeed(String dockItemId) {
         String id = dockItemId != null ? dockItemId.toLowerCase(Locale.US) : "";
         if ("youtube".equals(id)) {
-            return buildYoutubeBentoFeed();
+            String pkg = isPackageInstalled("com.google.android.youtube.tv")
+                    ? "com.google.android.youtube.tv" : preferredYoutubePkg();
+            return buildYoutubeBentoFeed(pkg);
+        }
+        if ("smarttube".equals(id)) {
+            return buildYoutubeBentoFeed("org.smarttube.stable");
         }
         if ("spotify".equals(id)) {
             return buildSpotifyBentoFeed();
@@ -750,16 +755,16 @@ public final class StageDataHub {
         return mediaPkg != null ? mediaPkg : "";
     }
 
-    /** Spotify TV / mobile are one player; SmartTube and YouTube TV are one player; else exact package. */
+    /** Spotify TV / mobile are one player; SmartTube variants are one player; official YouTube TV is separate. */
     public static boolean samePlayerFamily(String a, String b) {
         if (a == null || b == null || a.isEmpty() || b.isEmpty()) return false;
         if (a.equals(b)) return true;
         if (a.startsWith("com.spotify.") && b.startsWith("com.spotify.")) return true;
-        return isYoutubeFamily(a) && isYoutubeFamily(b);
+        return isSmartTubeFamily(a) && isSmartTubeFamily(b);
     }
 
-    private static boolean isYoutubeFamily(String p) {
-        return "org.smarttube.stable".equals(p) || "com.google.android.youtube.tv".equals(p)
+    private static boolean isSmartTubeFamily(String p) {
+        return "org.smarttube.stable".equals(p)
                 || "com.liskovsoft.smarttubetv.beta".equals(p) || "com.teamsmart.videomanager.tv".equals(p);
     }
 
@@ -1354,12 +1359,11 @@ public final class StageDataHub {
                 return new DockItem("netflix", "Netflix", pkg, StageMode.CINEMA_HERO,
                         0xFF6E1118, 0xFF280910, "Open Netflix", "Top 10 Today");
             case "org.smarttube.stable":
-                return new DockItem("youtube", "SmartTube", pkg, StageMode.MEDIA_BENTO,
+                return new DockItem("smarttube", "SmartTube", pkg, StageMode.MEDIA_BENTO,
                         0xFF4A481E, 0xFF6B1B29, "Open SmartTube", "Live Channels");
             case "com.google.android.youtube.tv":
-                if (hasSmartTube) return null;
                 return new DockItem("youtube", "YouTube", pkg, StageMode.MEDIA_BENTO,
-                        0xFF4A481E, 0xFF6B1B29, "Open YouTube", "Live Channels");
+                        0xFF6B1620, 0xFF3A1228, "Open YouTube", "Live Channels");
             case "com.spotify.tv.android":
                 return new DockItem("spotify", "Spotify", pkg, StageMode.MEDIA_BENTO,
                         0xFF144D2F, 0xFF2C1E5C, "Open Spotify", "Live Music & Charts");
@@ -1553,12 +1557,12 @@ public final class StageDataHub {
     // Bento Feed Builders (YouTube, Spotify + Live MediaSession, EShare/Cast)
     // =========================================================================================
 
-    private BentoFeed buildYoutubeBentoFeed() {
+    private BentoFeed buildYoutubeBentoFeed(String targetPkg) {
         List<BentoCard> pool;
         synchronized (lock) {
             pool = new ArrayList<BentoCard>(youtubeCards);
         }
-        String ytPkg = preferredYoutubePkg();
+        String ytPkg = (targetPkg != null && !targetPkg.isEmpty()) ? targetPkg : preferredYoutubePkg();
         List<BentoCard> top = new ArrayList<BentoCard>(3);
         List<BentoCard> mini = new ArrayList<BentoCard>(4);
 

@@ -772,7 +772,7 @@ public class StageActivity extends Activity implements StageDataHub.Listener {
         if (StageDataHub.SETTINGS_ID.equals(id)) {
             return buildSettingsFeed(item);
         }
-        if (("youtube".equals(id) || "spotify".equals(id) || "eshare".equals(id)) && dataHub != null) {
+        if (("youtube".equals(id) || "smarttube".equals(id) || "spotify".equals(id) || "eshare".equals(id)) && dataHub != null) {
             return dataHub.getBentoFeed(id);
         }
         return buildAppFeed(item);
@@ -1663,7 +1663,7 @@ public class StageActivity extends Activity implements StageDataHub.Listener {
             showHomeOptions();
         } else if (item.mode == StageModels.StageMode.MEDIA_BENTO) {
             String id = item.id != null ? item.id : "";
-            if ("youtube".equals(id) || "spotify".equals(id) || "eshare".equals(id)) {
+            if ("youtube".equals(id) || "smarttube".equals(id) || "spotify".equals(id) || "eshare".equals(id)) {
                 if ("spotify".equals(id) && dataHub != null && dataHub.isPlayingFrom(item.packageName)) {
                     executeHubAction("media:play_pause", item.packageName);
                 } else if (dataHub != null) {
