@@ -159,6 +159,7 @@ public final class StageDataHub {
     private static final Set<String> PROMOTE_TV_PKGS = new HashSet<String>(Arrays.asList(
             "com.vidbox.tv",
             "com.netflix.mediaclient",
+            "io.gh.reisxd.tizentube.cobalt",
             "org.smarttube.stable",
             "com.google.android.youtube.tv",
             "com.spotify.tv.android",
@@ -194,6 +195,7 @@ public final class StageDataHub {
             "com.apple.atve.androidtv.appletv",
             "com.vidbox.tv",
             "com.community.mbox.tv",
+            "io.gh.reisxd.tizentube.cobalt",
             "org.smarttube.stable",
             "com.google.android.youtube.tv",
             "com.netflix.mediaclient",
@@ -229,6 +231,7 @@ public final class StageDataHub {
             "com.aspiro.tidal",
             "com.soundcloud.android",
             "com.amazon.mp3",
+            "io.gh.reisxd.tizentube.cobalt",
             "org.smarttube.stable",
             "com.google.android.youtube.tv",
             "com.plexapp.android"
@@ -523,6 +526,9 @@ public final class StageDataHub {
             String pkg = isPackageInstalled("com.google.android.youtube.tv")
                     ? "com.google.android.youtube.tv" : preferredYoutubePkg();
             return buildYoutubeBentoFeed(pkg);
+        }
+        if ("tizentube".equals(id)) {
+            return buildYoutubeBentoFeed("io.gh.reisxd.tizentube.cobalt");
         }
         if ("smarttube".equals(id)) {
             return buildYoutubeBentoFeed("org.smarttube.stable");
@@ -969,9 +975,10 @@ public final class StageDataHub {
 
     private boolean launchYoutubeDeepLink(Context ctx, String uri, String preferredPkg) {
         String[] candidates = new String[]{
-                !preferredPkg.isEmpty() ? preferredPkg : "org.smarttube.stable",
-                "org.smarttube.stable",
+                !preferredPkg.isEmpty() ? preferredPkg : preferredYoutubePkg(),
+                "io.gh.reisxd.tizentube.cobalt",
                 "com.google.android.youtube.tv",
+                "org.smarttube.stable",
                 "com.google.android.youtube"
         };
         for (String c : candidates) {
@@ -1358,6 +1365,9 @@ public final class StageDataHub {
             case "com.netflix.mediaclient":
                 return new DockItem("netflix", "Netflix", pkg, StageMode.CINEMA_HERO,
                         0xFF6E1118, 0xFF280910, "Open Netflix", "Top 10 Today");
+            case "io.gh.reisxd.tizentube.cobalt":
+                return new DockItem("tizentube", "TizenTube", pkg, StageMode.MEDIA_BENTO,
+                        0xFF5A1638, 0xFF8C1D2E, "Open TizenTube", "Ad-Free YouTube");
             case "org.smarttube.stable":
                 return new DockItem("smarttube", "SmartTube", pkg, StageMode.MEDIA_BENTO,
                         0xFF4A481E, 0xFF6B1B29, "Open SmartTube", "Live Channels");
@@ -1542,9 +1552,10 @@ public final class StageDataHub {
     }
 
     private String preferredYoutubePkg() {
-        if (isPackageInstalled("org.smarttube.stable")) return "org.smarttube.stable";
+        if (isPackageInstalled("io.gh.reisxd.tizentube.cobalt")) return "io.gh.reisxd.tizentube.cobalt";
         if (isPackageInstalled("com.google.android.youtube.tv")) return "com.google.android.youtube.tv";
-        return "org.smarttube.stable";
+        if (isPackageInstalled("org.smarttube.stable")) return "org.smarttube.stable";
+        return "com.google.android.youtube.tv";
     }
 
     private String preferredSpotifyPkg() {

@@ -274,7 +274,7 @@ public final class DockIconFactory {
             drawClassicHomeIcon(c, p);
         } else if (token.contains("netflix")) {
             drawNetflixIcon(c, p);
-        } else if (token.contains("smarttube") && hasRealIcon(ctx, pkg)) {
+        } else if ((token.contains("tizentube") || token.contains("smarttube")) && hasRealIcon(ctx, pkg)) {
             drawGenericInstalledAppIcon(ctx, c, p, pkg, label);
         } else if ((token.contains("smarttube") || token.contains("youtube")) && !ytFamilyOther) {
             drawYouTubeIcon(c, p);
